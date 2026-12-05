@@ -17,7 +17,7 @@ const MANAGER_CAN_MANAGE = ["user", "engineer"];
 // CREATE USER (admin, or store manager - own store, user/engineer mattum)
 router.post("/", protect, adminOrManager, storeScope, async (req, res) => {
   try {
-    const { name, username, password, role, feedbackAccess, linkedRep, storeId: requestedStore } = req.body;
+    const { name, username, password, role, feedbackAccess, feedbackStores, linkedRep, storeId: requestedStore } = req.body;
     const isAdmin = req.user.role === "admin";
     const finalRole = role || "user";
 
@@ -55,6 +55,7 @@ router.post("/", protect, adminOrManager, storeScope, async (req, res) => {
       role: finalRole,
       feedbackAccess: isUser && ACCESS.includes(feedbackAccess) ? feedbackAccess : "none",
       linkedRep: isUser ? (linkedRep || "") : "",
+      feedbackStores: isAdmin && isUser && feedbackStores === "all" ? "all" : "own",
       storeId,
     });
     await user.save();
@@ -71,7 +72,7 @@ router.get("/", protect, adminOrManager, storeScope, async (req, res) => {
     const base = req.user.role === "admin" ? {} : { role: { $in: ["user", "engineer", "storeManager"] } };
     const users = await User.find(
       storeScope.and(req, base),
-      { username: 1, role: 1, name: 1, feedbackAccess: 1, linkedRep: 1, storeId: 1 }
+      { username: 1, role: 1, name: 1, feedbackAccess: 1, feedbackStores: 1, linkedRep: 1, storeId: 1 }
     );
     res.json(users);
   } catch (err) {
@@ -82,7 +83,7 @@ router.get("/", protect, adminOrManager, storeScope, async (req, res) => {
 // UPDATE feedback access / linked rep (admin only)
 router.patch("/:id/access", protect, adminOnly, async (req, res) => {
   try {
-    const { feedbackAccess, linkedRep } = req.body;
+    const { feedbackAccess, feedbackStores, linkedRep } = req.body;
     const upd = {};
 
     if (feedbackAccess !== undefined) {
@@ -90,6 +91,13 @@ router.patch("/:id/access", protect, adminOnly, async (req, res) => {
         return res.status(400).json({ message: "Invalid access value" });
       }
       upd.feedbackAccess = feedbackAccess;
+    }
+
+    if (feedbackStores !== undefined) {   // Phase 3C
+      if (!["own", "all"].includes(feedbackStores)) {
+        return res.status(400).json({ message: "Invalid feedback store value" });
+      }
+      upd.feedbackStores = feedbackStores;
     }
 
     if (linkedRep !== undefined) {

@@ -19,7 +19,7 @@ exports.feedbackAccess = async (req, res, next) => {
   try {
     if (req.user?.role === "admin") return next();
     const u = await User.findById(req.user.userId)
-      .select("role feedbackAccess linkedRep name username");
+      .select("role feedbackAccess feedbackStores linkedRep name username");
     if (!u || u.role !== "user" || !u.feedbackAccess || u.feedbackAccess === "none") {
       return res.status(403).json({ message: "No feedback access" });
     }

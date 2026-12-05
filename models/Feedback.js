@@ -2,9 +2,9 @@ const mongoose = require("mongoose");
 
 const AttemptSchema = new mongoose.Schema({
   status: String,                          // not_answered / busy / switched_off / wrong_number / callback
-  at:     { type: Date, default: Date.now },
-  by:     String,
-  note:   String,
+  at: { type: Date, default: Date.now },
+  by: String,
+  note: String,
 }, { _id: false });
 
 const AnswerSchema = new mongoose.Schema({
@@ -15,9 +15,10 @@ const AnswerSchema = new mongoose.Schema({
 }, { _id: false });
 
 const FeedbackSchema = new mongoose.Schema({
-  jobSheet:    { type: mongoose.Schema.Types.ObjectId, ref: "JobSheet", required: true },
-  jobSheetNo:  String,
-  scenario:    { type: String, required: true },   // delivered / delivered_nrna / repaired / pending / cancelled
+  jobSheet: { type: mongoose.Schema.Types.ObjectId, ref: "JobSheet", required: true },
+  jobSheetNo: String,
+  storeId: { type: mongoose.Schema.Types.ObjectId, ref: "Store" },
+  scenario: { type: String, required: true },   // delivered / delivered_nrna / repaired / pending / cancelled
   statusAtCall: String,
 
   // snapshot (report ku)
@@ -25,7 +26,7 @@ const FeedbackSchema = new mongoose.Schema({
   isDealer: { type: Boolean, default: false },
   engineer: String, serviceRep: String, dealer: String,
 
-    state: { type: String, enum: ["open", "done", "unreachable", "skipped", "internal"], default: "open" },
+  state: { type: String, enum: ["open", "done", "unreachable", "skipped", "internal"], default: "open" },
   skipReason: String,
   callAttempts: [AttemptSchema],
   nextCallAt: Date,
