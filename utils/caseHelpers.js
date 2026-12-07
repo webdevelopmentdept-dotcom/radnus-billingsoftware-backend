@@ -9,7 +9,7 @@ async function resolveAssignee(job, creatorUserId) {
   const repName = (job.service?.serviceRep || "").trim();
   if (!repName) return { assignee: null, note: "No service rep assigned on this job" };
 
-  const u = await User.findOne({ role: "user", linkedRep: new RegExp(`^${esc(repName)}$`, "i"), ...(await userStoreFilter(job.storeId)) })   // Phase 3C: andha job-oda store rep mattum
+  const u = await User.findOne({ role: "user", active: { $ne: false }, linkedRep: new RegExp(`^${esc(repName)}$`, "i"), ...(await userStoreFilter(job.storeId)) })   // Phase 3C: andha job-oda store rep mattum
     .select("name username");
   if (!u) return { assignee: null, note: `Service rep "${repName}" has no linked login` };
   if (String(u._id) === String(creatorUserId)) {

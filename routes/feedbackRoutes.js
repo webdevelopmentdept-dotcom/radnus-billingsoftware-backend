@@ -19,7 +19,17 @@ const REMOVED_QUESTIONS = [
   { scenario: "delivered", key: "warranty" },
 ];
 // Ellaa feedback routes ku login + feedback access (admin ku automatic)
-router.use(protect, feedbackAccess, storeScope, feedbackScope, jobGuard);   // Phase 3C: store scope (+ All-stores person) + job guard
+router.use(protect, feedbackAccess, storeScope, feedbackScope, jobGuard);
+
+// Relieved service reps (names) - "Relieved" badge-ku
+router.get("/relieved-reps", async (req, res) => {
+  try {
+    const reps = await require("mongoose").model("SalesRep").find({ active: false }).select("name").lean();
+    res.json(reps.map(r => r.name));
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});  
 
 const TAB_OF = {
   delivered: "delivered", delivered_nrna: "delivered",

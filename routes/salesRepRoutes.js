@@ -11,12 +11,12 @@ router.use((req, res, next) => {
   if (req.user?.role !== "admin" && req.body) delete req.body.storeId;
   next();
 });
- 
+
 /* Phase 2D: PUT / DELETE :id - vera store record na 404 */
 router.param("id", async (req, res, next, id) => {
   try {
     if (!require("mongoose").isValidObjectId(id)) return next();
-        const doc = await SalesRep.findById(id).select("storeId").lean();
+    const doc = await SalesRep.findById(id).select("storeId").lean();
     if (doc && !storeScope.canAccess(req, doc)) return res.status(404).json({ message: "Not found" });
     next();
   } catch (err) {
@@ -32,6 +32,8 @@ try {
   SalesRep = mongoose.model("SalesRep", new mongoose.Schema({
     name: { type: String, unique: true, required: true, trim: true },
     storeId: { type: mongoose.Schema.Types.ObjectId, ref: "Store" },
+    active: { type: Boolean, default: true },
+    relievedAt: { type: Date, default: null },
   }, { timestamps: true }));
 }
 
@@ -59,6 +61,23 @@ router.post("/", adminOnly, async (req, res) => {
     if (err.code === 11000) {
       return res.status(400).json({ message: "Sales Rep already exists" });
     }
+    res.status(500).json({ message: err.message });
+  }
+});
+
+
+// RELIEVE / REJOIN (login illaadha rep-kum)
+router.patch("/:id/active", adminOnly, async (req, res) => {
+  try {
+    const active = req.body.active !== false;
+    const rep = await SalesRep.findByIdAndUpdate(
+      req.params.id,
+      { active, relievedAt: active ? null : new Date() },
+      { new: true }
+    );
+    if (!rep) return res.status(404).json({ message: "Not found" });
+    res.json(rep);
+  } catch (err) {
     res.status(500).json({ message: err.message });
   }
 });

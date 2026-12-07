@@ -2,6 +2,8 @@ const express = require("express");
 const bcrypt = require("bcrypt");
 const mongoose = require("mongoose");
 const User = require("../models/User");
+const Engineer = require("../models/Engineer");
+const FeedbackCase = require("../models/FeedbackCase");
 const protect = require("../middleware/authMiddleware");
 const { adminOnly, adminOrManager } = require("../middleware/roleMiddleware");
 const storeScope = require("../middleware/storeScope");
@@ -72,7 +74,7 @@ router.get("/", protect, adminOrManager, storeScope, async (req, res) => {
     const base = req.user.role === "admin" ? {} : { role: { $in: ["user", "engineer", "storeManager"] } };
     const users = await User.find(
       storeScope.and(req, base),
-      { username: 1, role: 1, name: 1, feedbackAccess: 1, feedbackStores: 1, linkedRep: 1, storeId: 1 }
+      { username: 1, role: 1, name: 1, feedbackAccess: 1, feedbackStores: 1, linkedRep: 1, storeId: 1, active: 1 }
     );
     res.json(users);
   } catch (err) {
@@ -136,6 +138,63 @@ router.patch("/:id/store", protect, adminOnly, storeScope, async (req, res) => {
     res.status(500).json({ message: err.message });
   }
 });
+
+// DEACTIVATE / REACTIVATE (relieved employee) - admin, or store manager (own store user/engineer)
+const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const setActive = (makeActive) => async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: "Invalid user id" });
+
+    const target = await User.findById(req.params.id);
+    if (!target) return res.status(404).json({ message: "User not found" });
+
+    if (String(target._id) === String(req.user.userId)) {
+      return res.status(400).json({ message: "You cannot deactivate your own account" });
+    }
+    if (req.user.role !== "admin" && !MANAGER_CAN_MANAGE.includes(target.role)) {
+      return res.status(404).json({ message: "User not found" });
+    }
+    if (!storeScope.canAccess(req, target)) {
+      return res.status(404).json({ message: "User not found" });
+    }
+
+    target.active = makeActive;
+    target.deactivatedAt = makeActive ? undefined : new Date();
+    target.deactivatedBy = makeActive ? undefined : String(req.user.userId);
+    await target.save();
+    protect.forget(target._id);                       // pazhaya token udane block
+
+    const flag = { active: makeActive, relievedAt: makeActive ? null : new Date() };
+
+    // Service rep link -> rep "Relieved" (job sheet / feedback data-la ethuvum maaradhu)
+    if (target.linkedRep) {
+      await mongoose.model("SalesRep").updateMany(
+        { name: new RegExp(`^${escRe(target.linkedRep.trim())}$`, "i") }, flag
+      );
+    }
+    // Engineer user -> Engineer master (name match, dashboard maariye)
+    if (target.role === "engineer") {
+      const nm = (target.name || target.username || "").trim();
+      if (nm) await Engineer.updateMany({ name: new RegExp(`^${escRe(nm)}$`, "i") }, flag);
+    }
+    // Open cases -> admin-ku route (stuck aagaama)
+    if (!makeActive) {
+      await FeedbackCase.updateMany(
+        { "assignedTo.userId": String(target._id), status: { $in: ["open", "seen"] } },
+        { $set: { assignedTo: null, routedTo: "admin", routeNote: "Rep relieved - routed to admin" } }
+      );
+    }
+
+    res.json({ message: makeActive ? "User reactivated ✅" : "User deactivated ✅" });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+};
+
+router.patch("/:id/deactivate", protect, adminOrManager, storeScope, setActive(false));
+router.patch("/:id/reactivate", protect, adminOrManager, storeScope, setActive(true));
+
 
 // DELETE USER (admin, or store manager - own store user/engineer mattum)
 router.delete("/:id", protect, adminOrManager, storeScope, async (req, res) => {

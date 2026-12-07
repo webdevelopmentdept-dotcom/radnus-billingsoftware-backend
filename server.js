@@ -78,6 +78,9 @@ app.post("/api/login", loginLimiter, async (req, res) => {
     const isMatch = await bcrypt.compare(password, user.password);
     if (!isMatch) return res.status(401).json({ message: "Invalid username or password" });
 
+    if (user.active === false) {
+      return res.status(403).json({ message: "Your account is disabled. Please contact admin." });
+    }
     const token = jwt.sign(
       { userId: user._id, role: user.role },
       process.env.JWT_SECRET,
