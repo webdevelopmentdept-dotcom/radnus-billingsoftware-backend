@@ -6,13 +6,20 @@ exports.adminOnly = (req, res, next) => {
   res.status(403).json({ message: "Admin only" });
 };
 
+// Phase 2D: Admin (or) Store Manager
+exports.adminOrManager = (req, res, next) => {
+  const r = req.user?.role;
+  if (r === "admin" || r === "storeManager") return next();
+  res.status(403).json({ message: "Admin or Store Manager only" });
+};
+
 // Feedback access: admin (or) user role + feedbackAccess != none
 // DB la irundhu paakkurom, so admin toggle maathina udane velai seiyum (re-login venaam)
 exports.feedbackAccess = async (req, res, next) => {
   try {
     if (req.user?.role === "admin") return next();
     const u = await User.findById(req.user.userId)
-      .select("role feedbackAccess linkedRep name username");
+      .select("role feedbackAccess feedbackStores linkedRep name username");
     if (!u || u.role !== "user" || !u.feedbackAccess || u.feedbackAccess === "none") {
       return res.status(403).json({ message: "No feedback access" });
     }

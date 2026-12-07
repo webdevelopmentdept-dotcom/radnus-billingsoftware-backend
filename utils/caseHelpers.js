@@ -1,4 +1,5 @@
 const FeedbackCase = require("../models/FeedbackCase");
+const { userStoreFilter } = require("./storeFilter");  
 const User = require("../models/User");
 
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -8,7 +9,7 @@ async function resolveAssignee(job, creatorUserId) {
   const repName = (job.service?.serviceRep || "").trim();
   if (!repName) return { assignee: null, note: "No service rep assigned on this job" };
 
-  const u = await User.findOne({ role: "user", linkedRep: new RegExp(`^${esc(repName)}$`, "i") })
+  const u = await User.findOne({ role: "user", linkedRep: new RegExp(`^${esc(repName)}$`, "i"), ...(await userStoreFilter(job.storeId)) })   // Phase 3C: andha job-oda store rep mattum
     .select("name username");
   if (!u) return { assignee: null, note: `Service rep "${repName}" has no linked login` };
   if (String(u._id) === String(creatorUserId)) {
@@ -42,6 +43,7 @@ async function createDisputeCase({ job, feedbackId, creator, remark }) {
     type: "delivery_dispute",
     jobSheet: job._id,
     jobSheetNo: job.jobSheetNo,
+    storeId: job.storeId, 
     feedback: feedbackId,
     customerName: job.customer?.name || "",
     contact: job.customer?.contact || "",

@@ -16,6 +16,7 @@ const FeedbackCaseSchema = new mongoose.Schema({
 
   jobSheet: { type: mongoose.Schema.Types.ObjectId, ref: "JobSheet", required: true },
   jobSheetNo: String,
+  storeId: { type: mongoose.Schema.Types.ObjectId, ref: "Store" },   // Phase 3C: job-oda store (illa = Main Store)
   feedback: { type: mongoose.Schema.Types.ObjectId, ref: "Feedback" },
   customerName: String,
   contact: String,

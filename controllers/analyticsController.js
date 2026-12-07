@@ -2,9 +2,22 @@
 // Admin analytics: bookings / delivery / revenue (service-rep wise + engineer wise) + feedback.
 // Read-only. Nothing in the existing collections is changed.
 
-const JobSheet     = require("../models/JobSheet");
-const Feedback     = require("../models/Feedback");
-const FeedbackCase = require("../models/FeedbackCase");
+const { AsyncLocalStorage } = require("async_hooks");
+const storeScope = require("../middleware/storeScope");   // Phase 4
+const RawJobSheet     = require("../models/JobSheet");
+const RawFeedback     = require("../models/Feedback");
+const RawFeedbackCase = require("../models/FeedbackCase");
+
+// Phase 4: admin store selector -> ella analytics query-kum andha store-ku mattum (selector illa = ella store)
+const als = new AsyncLocalStorage();
+const sc = () => (als.getStore() || {}).SC || {};
+const scoped = (M) => ({
+  countDocuments: (m = {}) => M.countDocuments({ $and: [m, sc()] }),
+  aggregate: (p) => M.aggregate([{ $match: sc() }, ...p]),
+});
+const JobSheet = scoped(RawJobSheet);
+const Feedback     = scoped(RawFeedback);
+const FeedbackCase = scoped(RawFeedbackCase);
 
 const DAY       = 24 * 60 * 60 * 1000;
 const TZ        = "Asia/Kolkata";
@@ -55,6 +68,9 @@ function parseRange(q) {
   if (b < a) [a, b] = [b, a];
   return { from: a, to: b, fromStr: from, toStr: to };
 }
+
+// Phase 4: storeAnalyticsController-kku shared helpers
+exports._h = { DAY, TZ, DELIVERED, DONE, rng, createdMatch, cancelledMatch, deliveredMatch, repairedMatch, openMatch, tatDays, tatOk, deliveredAt, parseRange };
 
 /* ---------- period KPIs (current + previous period) ---------- */
 async function periodKpis(from, to) {
@@ -275,7 +291,8 @@ async function feedbackBlock(from, to) {
 }
 
 /* ---------- GET /api/analytics/overview?from=YYYY-MM-DD&to=YYYY-MM-DD ---------- */
-exports.getOverview = async (req, res) => {
+exports.getOverview = (req, res) => als.run({ SC: storeScope.cond(req) }, () => getOverviewInner(req, res));   // Phase 4: store-scoped
+const getOverviewInner = async (req, res) => {
   try {
     const { from, to, fromStr, toStr } = parseRange(req.query);
     const R = rng(from, to);

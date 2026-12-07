@@ -9,13 +9,17 @@ const { feedbackAccess, adminOnly } = require("../middleware/roleMiddleware");
 const { createDisputeCase } = require("../utils/caseHelpers");
 const FeedbackExclude = require("../models/FeedbackExclude");
 const FeedbackCase = require("../models/FeedbackCase");
+const Store = require("../models/Store");                 // Phase 3C
+const storeScope = require("../middleware/storeScope");   // Phase 3C
+const feedbackScope = require("../utils/feedbackScope");   // Phase 3C: "All stores" feedback person
+const jobGuard = require("../utils/jobGuard");
 
 // Indha questions DB-la irundhaalum form-la varaadhu
 const REMOVED_QUESTIONS = [
   { scenario: "delivered", key: "warranty" },
 ];
 // Ellaa feedback routes ku login + feedback access (admin ku automatic)
-router.use(protect, feedbackAccess);
+router.use(protect, feedbackAccess, storeScope, feedbackScope, jobGuard);   // Phase 3C: store scope (+ All-stores person) + job guard
 
 const TAB_OF = {
   delivered: "delivered", delivered_nrna: "delivered",
@@ -31,7 +35,7 @@ const actorOf = (req) => ({
 
 // ✅ NEW — "Done" tab filter (shared by /queue count and /done list)
 const doneFilter = (req) => {
-  const base = { state: { $in: ["done", "internal", "skipped", "unreachable"] } };
+  const base = { state: { $in: ["done", "internal", "skipped", "unreachable"] }, ...storeScope.cond(req) };   // Phase 3C
   if (req.user.role === "admin") return base;
   const me = actorOf(req);
   return {
@@ -47,6 +51,7 @@ const baseFields = (job, scenario) => ({
   jobSheetNo: job.jobSheetNo,
   scenario,
   statusAtCall: job.device?.mobileStatus || "",
+  storeId: job.storeId, 
   customerName: job.customer?.name || "",
   contact: job.customer?.contact || "",
   phone: normalizePhone(job.customer?.contact),
@@ -79,7 +84,7 @@ router.get("/queue", async (req, res) => {
       if (!isNaN(t) && t < createdAt.$lte) createdAt.$lte = t;
     }
 
-    const jobs = await JobSheet.find({ createdAt })
+    const jobs = await JobSheet.find(storeScope.and(req, { createdAt })).select("storeId")  
       .select("jobSheetNo customer.name customer.contact device.make device.model device.mobileStatus service.engineer service.serviceRep service.dealer service.deliveryDate isCancelled createdAt visualIssues")
       .lean();
 
@@ -135,12 +140,12 @@ router.get("/queue", async (req, res) => {
           customerName: j.customer?.name || "-",
           contact: j.customer?.contact || "",
           isDealer: !!j.service?.dealer,
-            lastCalledAt: phone && cooledMap.has(phone) ? new Date(cooledMap.get(phone)) : null,
+          lastCalledAt: phone && cooledMap.has(phone) ? new Date(cooledMap.get(phone)) : null,
           jobs: [], oldestDays: 0,
         };
       }
       groups[key].jobs.push({
-        _id: j._id, jobSheetNo: j.jobSheetNo, scenario,
+        _id: j._id, jobSheetNo: j.jobSheetNo, storeId: j.storeId || null, scenario,
         status: j.device?.mobileStatus || "",
         make: j.device?.make || "", model: j.device?.model || "",
         daysOld,
@@ -167,10 +172,41 @@ router.get("/queue", async (req, res) => {
   }
 });
 
+
+/* ============ STORES (feedback card-la store badge-ku) ============ */
+// All-stores person / admin(All) -> ella store | matravanga -> avanga store mattum
+router.get("/stores", async (req, res) => {
+  try {
+    const sc = req.scope;
+    if (!sc || sc.legacy) return res.json([]);
+    const list = sc.all
+      ? await Store.find().select("name code city isDefault").lean()
+      : (sc.store ? [sc.store] : []);
+    res.json(list);
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+/* ============ STORES (feedback card-la store badge-ku) ============ */
+// All-stores person / admin(All) -> ella store | matravanga -> avanga store mattum
+router.get("/stores", async (req, res) => {
+  try {
+    const sc = req.scope;
+    if (!sc || sc.legacy) return res.json([]);
+    const list = sc.all
+      ? await Store.find().select("name code city isDefault").lean()
+      : (sc.store ? [sc.store] : []);
+    res.json(list);
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
 /* ============ QUESTIONS ============ */
 router.get("/questions", async (req, res) => {
   try {
-        const qs = await FeedbackQuestion.find({ active: true, $nor: REMOVED_QUESTIONS })
+    const qs = await FeedbackQuestion.find({ active: true, $nor: REMOVED_QUESTIONS })
       .sort({ scenario: 1, order: 1 }).lean();
     res.json(qs);
   } catch (err) {
@@ -186,7 +222,7 @@ router.get("/history", async (req, res) => {
     const rx = phoneRegex(digits);
     if (!rx) return res.json({ phone: digits, names: [], visitCount: 0, jobs: [], feedbacks: [] });
 
-    const jobs = await JobSheet.find({ $or: [{ "customer.contact": rx }, { "customer.altContact": rx }] })
+    const jobs = await JobSheet.find(storeScope.and(req, { $or: [{ "customer.contact": rx }, { "customer.altContact": rx }] })).select("storeId") 
       .select("jobSheetNo customer.name device.make device.model device.mobileStatus visualIssues service.engineer service.serviceRep service.deliveryDate isCancelled createdAt")
       .sort({ createdAt: -1 }).lean();
 
@@ -203,13 +239,15 @@ router.get("/history", async (req, res) => {
       }
     });
 
-    const feedbacks = await Feedback.find({ phone: digits, state: "done" })
-            .select("jobSheetNo scenario rating flags comments collectedBy collectedAt answers")
+
+    const feedbacks = await Feedback.find({ phone: digits, state: "done", ...storeScope.cond(req) }) 
+      .select("jobSheetNo scenario rating flags comments collectedBy collectedAt answers")
       .sort({ collectedAt: -1 }).lean();
 
     const attempted = await Feedback.find({
       phone: digits,
       state: { $in: ["open", "unreachable"] },
+      ...storeScope.cond(req),
       "callAttempts.0": { $exists: true },
     }).select("jobSheetNo state callAttempts nextCallAt").lean();
 
@@ -220,7 +258,7 @@ router.get("/history", async (req, res) => {
       firstVisit: jobs.length ? jobs[jobs.length - 1].createdAt : null,
       lastVisit: jobs.length ? jobs[0].createdAt : null,
       hasDispute: feedbacks.some((f) => f.flags?.includes("delivery_dispute")),
-            jobs, feedbacks, attempted,
+      jobs, feedbacks, attempted,
     });
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -278,7 +316,7 @@ router.post("/", async (req, res) => {
     if (!job) return res.status(404).json({ message: "Job not found" });
 
     const scenario = getScenario(job);
-        const questions = await FeedbackQuestion.find({ scenario, active: true, $nor: REMOVED_QUESTIONS })
+    const questions = await FeedbackQuestion.find({ scenario, active: true, $nor: REMOVED_QUESTIONS })
       .sort({ order: 1 }).lean();
 
     const ans = {};
@@ -355,6 +393,7 @@ router.post("/", async (req, res) => {
 router.get("/summary", adminOnly, async (req, res) => {
   try {
     const now = new Date();
+    const SC = storeScope.cond(req);
     const from = req.query.from
       ? new Date(req.query.from + "T00:00:00")
       : new Date(now.getFullYear(), now.getMonth(), 1);
@@ -372,22 +411,23 @@ router.get("/summary", adminOnly, async (req, res) => {
 
     const [done, attempted, prevDone, prevAttempted, questionMeta, unreachable, openAttempts, caseList, caseCreated, closedByStaff] =
       await Promise.all([
-        Feedback.find({ state: "done", collectedAt: { $gte: from, $lte: to } })
+        Feedback.find({ state: "done", collectedAt: { $gte: from, $lte: to }, ...SC })
           .select("scenario rating flags collectedBy collectedAt engineer serviceRep answers").lean(),
-        Feedback.find({ "callAttempts.at": { $gte: from, $lte: to } })
+        Feedback.find({ "callAttempts.at": { $gte: from, $lte: to }, ...SC })
           .select("callAttempts").lean(),
-        Feedback.find({ state: "done", collectedAt: { $gte: prevFrom, $lte: prevTo } })
+        Feedback.find({ state: "done", collectedAt: { $gte: prevFrom, $lte: prevTo }, ...SC })
           .select("rating flags").lean(),
-        Feedback.find({ "callAttempts.at": { $gte: prevFrom, $lte: prevTo } })
+        Feedback.find({ "callAttempts.at": { $gte: prevFrom, $lte: prevTo }, ...SC })
           .select("callAttempts").lean(),
         FeedbackQuestion.find().select("scenario key order").lean(),
-        Feedback.countDocuments({ state: "unreachable", updatedAt: { $gte: from, $lte: to } }),
-        Feedback.countDocuments({ state: "open", "callAttempts.0": { $exists: true } }),
-        FeedbackCase.find({ status: { $ne: "closed" } }).select("status escalated").lean(),
-        FeedbackCase.countDocuments({ createdAt: { $gte: from, $lte: to } }),
+        Feedback.countDocuments({ state: "unreachable", updatedAt: { $gte: from, $lte: to }, ...SC }),
+        Feedback.countDocuments({ state: "open", "callAttempts.0": { $exists: true }, ...SC }),
+        FeedbackCase.find({ status: { $ne: "closed" }, ...SC }).select("status escalated").lean(),
+        FeedbackCase.countDocuments({ createdAt: { $gte: from, $lte: to }, ...SC }),
         // jobs an employee closed WITHOUT collecting feedback (skip / internal / unreachable)
         Feedback.find({
           state: { $in: ["skipped", "internal", "unreachable"] },
+          ...SC,
           "collectedBy.name": { $exists: true, $ne: "" },
           updatedAt: { $gte: from, $lte: to },
         }).select("state collectedBy updatedAt").lean(),
@@ -404,10 +444,10 @@ router.get("/summary", adminOnly, async (req, res) => {
 
     const emp = {};
     const getEmp = (n) =>
-      (emp[n] ||= {
-        name: n, collected: 0, ratingSum: 0, ratingN: 0, flagged: 0, byScenario: {}, attempts: {}, attemptTotal: 0,
-        skipped: 0, internal: 0, closedUnreach: 0, days: {}, firstAt: 0, lastAt: 0,
-      });
+    (emp[n] ||= {
+      name: n, collected: 0, ratingSum: 0, ratingN: 0, flagged: 0, byScenario: {}, attempts: {}, attemptTotal: 0,
+      skipped: 0, internal: 0, closedUnreach: 0, days: {}, firstAt: 0, lastAt: 0,
+    });
 
     // day-wise activity + first / last activity time per employee
     const touch = (e, at, kind) => {
@@ -600,7 +640,7 @@ router.get("/done", async (req, res) => {
     const filter = doneFilter(req);
     const list = await Feedback.find(filter)
       .sort({ updatedAt: -1 }).limit(150)
-      .select("jobSheetNo customerName scenario rating flags state skipReason collectedBy updatedAt callAttempts").lean();
+      .select("jobSheetNo storeId customerName scenario rating flags state skipReason collectedBy updatedAt callAttempts")
     res.json(list);
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -611,19 +651,17 @@ router.get("/done", async (req, res) => {
 router.get("/attempts", async (req, res) => {
   try {
     const base = {
-            state: "open",
+      state: "open",
       "callAttempts.0": { $exists: true },
     };
-    let filter = base;
+    let filter = { ...base, ...storeScope.cond(req) }; 
     if (req.user.role !== "admin") {
       const me = actorOf(req);
-      filter = { ...base, "callAttempts.by": me.name };
+      filter = { ...filter, "callAttempts.by": me.name };
     }
     const list = await Feedback.find(filter)
       .sort({ updatedAt: -1 }).limit(300)
-      .select("jobSheet jobSheetNo customerName contact phone isDealer scenario state callAttempts nextCallAt updatedAt")
-      .lean();
-
+      .select("jobSheet jobSheetNo storeId customerName contact phone isDealer scenario state callAttempts nextCallAt updatedAt")
     // Call screen open panna job details venum
     const jobs = await JobSheet.find({ _id: { $in: list.map((f) => f.jobSheet) } })
       .select("jobSheetNo customer.name customer.contact device.make device.model device.mobileStatus service.engineer service.serviceRep service.deliveryDate isCancelled createdAt visualIssues")
@@ -739,6 +777,7 @@ router.post("/internal", async (req, res) => {
         if (CFG.MAX_AGE_DAYS > 0) range.$gte = new Date(now - CFG.MAX_AGE_DAYS * DAY);
         const more = await JobSheet.find({
           "customer.contact": rx,
+          ...storeScope.cond(req), 
           createdAt: range,
         }).select("_id").lean();
         more.forEach((m) => idSet.add(String(m._id)));

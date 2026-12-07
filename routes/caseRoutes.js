@@ -4,6 +4,7 @@ const protect = require("../middleware/authMiddleware");
 const User = require("../models/User");
 const JobSheet = require("../models/JobSheet");
 const FeedbackCase = require("../models/FeedbackCase");
+const storeScope = require("../middleware/storeScope");
 
 const HOUR = 3600000;
 // "readonly" = admin only views cases the rep / employee are handling
@@ -11,7 +12,7 @@ const HOUR = 3600000;
 const ADMIN_MODE = process.env.CASE_ADMIN_MODE || "readonly";
 const OUTCOMES = ["delivery_confirmed", "customer_confusion", "status_wrong", "device_missing"];
 
-router.use(protect);
+router.use(protect, storeScope);
 
 // logged-in user ah DB la irundhu edukkurom
 router.use(async (req, res, next) => {
@@ -22,6 +23,19 @@ router.use(async (req, res, next) => {
     next();
   } catch (e) {
     res.status(500).json({ message: e.message });
+  }
+});
+
+/* Phase 3C: admin (store select pannirundhaa) vera store case-a id-la thirandhaalum 404.
+   Rep / employee ku maatham illa (avanga already assignee / creator-a irundha mattum paakkalaam) */
+router.param("id", async (req, res, next, id) => {
+  try {
+    if (req.me?.role !== "admin" || !require("mongoose").isValidObjectId(id)) return next();
+    const doc = await FeedbackCase.findById(id).select("storeId").lean();
+    if (doc && !storeScope.canAccess(req, doc)) return res.status(404).json({ message: "Case not found" });
+    next();
+  } catch (e) {
+    next(e);
   }
 });
 
@@ -57,7 +71,7 @@ router.get("/badge", async (req, res) => {
     let count = 0;
 
     if (req.me.role === "admin") {
-      const list = await FeedbackCase.find({ status: { $ne: "closed" } })
+      const list = await FeedbackCase.find({ status: { $ne: "closed" }, ...storeScope.cond(req) })
         .select("status routedTo escalated createdAt").lean();
       count = list.filter((c) =>
         c.escalated ||
@@ -87,7 +101,10 @@ router.get("/", async (req, res) => {
     if (req.me.role !== "admin") {
       filter.$or = [{ "assignedTo.userId": id }, { "createdBy.userId": id }];
     }
-    const list = await FeedbackCase.find(filter).sort({ updatedAt: -1 }).limit(200).select("-messages").lean();
+
+    // Phase 3C: admin-ku store scope (rep / employee already person-wise)
+    const scoped = req.me.role === "admin" ? { $and: [filter, storeScope.cond(req)] } : filter;
+    const list = await FeedbackCase.find(scoped).sort({ updatedAt: -1 }).limit(200).select("-messages").lean();
 
     const now = Date.now();
     res.json(list.map((c) => {

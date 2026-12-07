@@ -1,6 +1,7 @@
 const express = require("express");
 const jwt = require("jsonwebtoken");
 const { tools, runTool } = require("../services/aiTools");
+const storeScope = require("../middleware/storeScope");
 
 const router = express.Router();
 
@@ -109,7 +110,7 @@ async function callGemini(body) {
   throw lastErr;
 }
 
-router.post("/ask", auth, async (req, res) => {
+router.post("/ask", auth, storeScope, async (req, res) => {
   try {
     if (!process.env.GEMINI_API_KEY) {
       return res.status(500).json({ error: "AI key not configured" });
@@ -126,12 +127,19 @@ router.post("/ask", auth, async (req, res) => {
         parts: [{ text: String(m.content).slice(0, 1500) }],
       }));
 
+      // Phase 4: admin store selector -> AI answers andha store-ku mattum; "All Stores" na ellaa store-um
+    const sc = req.scope || {};
+    const cond = storeScope.cond(req);
+    const scopeNote = sc.legacy ? "" : sc.all
+      ? "Store scope: ALL stores of the franchise network."
+      : `Store scope: ONLY ${sc.store?.name || "the selected store"} (${sc.store?.code || ""}). Answer only for this store; if asked about other stores, say the admin must switch the store selector to All Stores.`;
+
     const system = `You are "Ask Radnus AI", a business insights assistant for Radnus service (mobile repair) billing software.
 Today is ${new Date().toISOString().slice(0, 10)}. Currency is INR (₹).
 Use ONLY the provided tools for numbers. Never guess or invent figures. If a tool returns nothing, say there is no data for that period.
 Convert phrases like "this month", "last week", "yesterday" into exact from/to dates (YYYY-MM-DD).
 "Profit" means service charge (income minus spare and others).
-Only one store exists right now; if asked to compare stores, say store-wise data is not available yet.
+The business has several franchise stores. ${scopeNote} To compare or rank stores, cities or states, use group_by "store", "city" or "state" (jobs without a store belong to the Main Store).
 Reply short and simple, in the same language as the question (English, Tamil or Tanglish). Plain text only. For several rows use "-" lists.`;
 
     const contents = [...history, { role: "user", parts: [{ text: question }] }];
@@ -161,7 +169,7 @@ Reply short and simple, in the same language as the question (English, Tamil or 
       for (const p of calls) {
         let out;
         try {
-          out = await runTool(p.functionCall.name, p.functionCall.args || {});
+          out = await runTool(p.functionCall.name, p.functionCall.args || {}, { cond });
         } catch (e) {
           console.error("AI TOOL ERROR:", p.functionCall.name, e.message);
           out = { error: "Query failed" };
