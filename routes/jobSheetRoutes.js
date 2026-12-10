@@ -6,6 +6,7 @@ const JobSheet = require("../models/JobSheet");
 const Feedback = require("../models/Feedback");
 const upload = require("../middleware/upload");
 const storeScope = require("../middleware/storeScope");
+const TelecallerEntry = require("../models/TelecallerEntry");
 const { allocateJobNumber, releaseJobNumber, peekNextNumber } = require("../utils/jobNumber");
 const { engineerLimits } = require("../middleware/roleLimits");
 
@@ -266,6 +267,17 @@ router.post("/", upload.single("idProofImage"), async (req, res) => {
     // schema expects it nested inside "service". Merge it in here, otherwise it
     // silently gets dropped and Advance Report shows nothing.
 
+    // Telecaller lead-oda save na: lock check munnaadiye (job number allocate aagaadhu)
+    let leadEntry = null;
+    if (req.body.entryId) {
+      leadEntry = await TelecallerEntry.findOne({
+        _id: req.body.entryId, status: "taken", takenBy: req.user.userId, ...storeScope.cond(req),
+      });
+      if (!leadEntry) {
+        return res.status(409).json({ message: "This telecaller lead is no longer assigned to you. Take it again from Telecaller Leads." });
+      }
+    }
+    
     // Phase 3: number server-la atomic-a edukkum (client number-a nambaadhu). null = legacy -> pazhaya vazhi
     alloc = await allocateJobNumber(req);
     const jobSheetNo = alloc ? alloc.jobSheetNo : clientJobNo;
@@ -313,6 +325,18 @@ router.post("/", upload.single("idProofImage"), async (req, res) => {
     }
 
     await newJob.save();
+
+    // Real job sheet save aanadhum telecaller lead COMPLETED (telecaller count idha vachi dhaan)
+    if (leadEntry) {
+      try {
+        await TelecallerEntry.updateOne(
+          { _id: leadEntry._id, status: "taken", takenBy: req.user.userId },
+          { $set: { status: "completed", jobSheetId: newJob._id, jobSheetNo: newJob.jobSheetNo, completedAt: new Date() } }
+        );
+      } catch (linkErr) {
+        console.error("LEAD COMPLETE LINK ERROR:", linkErr);   // job already saved, so response fail aagaadhu
+      }
+    }
 
     // ✅ WhatsApp status message on initial save (e.g. Device Status = "Received").
     // Fire-and-forget: doesn't block the response, doesn't fail the save if WhatsApp errors.

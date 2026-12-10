@@ -13,8 +13,8 @@ const router = express.Router();
 const ACCESS = ["none", "with_billing", "only"];
 
 // Phase 2D: yaaru entha role create/manage pannalam
-const ADMIN_CAN_CREATE = ["admin", "user", "engineer", "storeManager"];
-const MANAGER_CAN_MANAGE = ["user", "engineer"];
+const ADMIN_CAN_CREATE = ["admin", "user", "engineer", "storeManager", "telecaller"];
+const MANAGER_CAN_MANAGE = ["user", "engineer", "telecaller"];
 
 // CREATE USER (admin, or store manager - own store, user/engineer mattum)
 router.post("/", protect, adminOrManager, storeScope, async (req, res) => {
@@ -33,8 +33,8 @@ router.post("/", protect, adminOrManager, storeScope, async (req, res) => {
     // Store: admin-ku store illa. Store manager-ku store KATTAYAM (explicit). Matravanga: server decide pannum.
     let storeId;
     if (finalRole !== "admin") {
-      if (finalRole === "storeManager" && !requestedStore) {
-        return res.status(400).json({ message: "Select a store for the Store Manager" });
+      if (isAdmin && ["storeManager", "telecaller"].includes(finalRole) && !requestedStore) {
+       return res.status(400).json({ message: "Select a store for this role" });
       }
       storeId = await storeScope.pickStoreId(req, requestedStore);
       if (storeId === null) return res.status(400).json({ message: "Invalid store" });
@@ -71,7 +71,7 @@ router.post("/", protect, adminOrManager, storeScope, async (req, res) => {
 // GET USERS (admin: scope-padi ellaarum | store manager: own store, admin accounts illa)
 router.get("/", protect, adminOrManager, storeScope, async (req, res) => {
   try {
-    const base = req.user.role === "admin" ? {} : { role: { $in: ["user", "engineer", "storeManager"] } };
+    const base = req.user.role === "admin" ? {} : { role: { $in: ["user", "engineer", "storeManager", "telecaller"] } };
     const users = await User.find(
       storeScope.and(req, base),
       { username: 1, role: 1, name: 1, feedbackAccess: 1, feedbackStores: 1, linkedRep: 1, storeId: 1, active: 1 }

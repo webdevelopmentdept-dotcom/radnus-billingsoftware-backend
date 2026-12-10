@@ -104,9 +104,24 @@ app.post("/api/login", loginLimiter, async (req, res) => {
   }
 });
 
+// HRMS -> Billing server-to-server (API key)
+app.use("/api/integration", require("./routes/integrationRoutes"));
+
 // ================= AUTH GUARD =================
 // Idhukku keela irukkura ELLA /api routes-kum valid login token kattayam.
 app.use("/api", protect);
+
+
+// Telecaller role: allowlist mattum (matha ella /api routes-um block)
+app.use("/api", (req, res, next) => {
+  if (req.user?.role !== "telecaller") return next();
+  const p = req.path;
+  const own = /^\/telecaller(\/|$)/.test(p);
+  const masterRead = req.method === "GET" && /^\/(makes|models|faults|districts|taluks)(\/|$)/.test(p);
+  const storeRead = req.method === "GET" && p === "/stores/mine";
+  if (own || masterRead || storeRead) return next();
+  res.status(403).json({ message: "Not allowed for your role" });
+});
 
 // ================= ROUTES =================
 app.use("/api/jobsheets", require("./routes/jobSheetRoutes"));
@@ -128,6 +143,7 @@ app.use("/api/ai", require("./routes/aiRoutes"));
 app.use("/api/taluks", talukRoutes);
 app.use("/api/spares", require("./routes/Spareroutes"));
 app.use("/api/stores", require("./routes/storeRoutes"));
+app.use("/api/telecaller", require("./routes/telecallerRoutes"));
 
 // ================= TEST EMAIL =================
 // app.get("/test-email", async (req, res) => {
