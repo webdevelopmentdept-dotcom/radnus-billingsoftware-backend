@@ -1,0 +1,583 @@
+// routes/telecallerRoutes.js
+// Phase 1 - Telecaller entries (draft -> awaiting). Billing side (take / save) Phase 2.
+const express = require("express");
+const mongoose = require("mongoose");
+const router = express.Router();
+
+const Entry = require("../models/TelecallerEntry");
+const User = require("../models/User");
+const Store = require("../models/Store");
+const JobSheet = require("../models/JobSheet");
+const upload = require("../middleware/upload");
+const storeScope = require("../middleware/storeScope");
+
+router.use(storeScope);
+
+// telecaller + admin paakkalaam
+router.use((req, res, next) => {
+    const r = req.user?.role;
+    if (["telecaller", "admin", "user", "storeManager"].includes(r)) return next();
+    res.status(403).json({ message: "Telecaller access only" });
+});
+
+// create / edit / pod / cancel - telecaller mattum
+const teleOnly = (req, res, next) => {
+    if (req.user?.role === "telecaller") return next();
+    res.status(403).json({ message: "Only telecallers can change entries" });
+};
+
+// telecaller / admin mattum (telecaller-oda own list)
+const teleOrAdmin = (req, res, next) => {
+    const r = req.user?.role;
+    if (r === "telecaller" || r === "admin") return next();
+    res.status(403).json({ message: "Telecaller access only" });
+};
+
+// billing person (reception / store manager / admin)
+const billingOnly = (req, res, next) => {
+    const r = req.user?.role;
+    if (["user", "storeManager", "admin"].includes(r)) return next();
+    res.status(403).json({ message: "Billing access only" });
+};
+
+// courier: Received mark aana appuram dhaan, walk-in: udane take pannalaam
+const READY = { $or: [{ deliveryMode: "walkin" }, { deliveryMode: "courier", receivedAt: { $ne: null } }] };
+// ---- IST date helpers (server UTC-la irundhaalum sariyaa work aagum) ----
+const IST = 5.5 * 60 * 60 * 1000;
+const isYmd = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || ""));
+const istStart = (ymd) => new Date(`${ymd}T00:00:00+05:30`);
+const istEnd = (ymd) => new Date(`${ymd}T23:59:59.999+05:30`);
+const istToday = () => new Date(Date.now() + IST).toISOString().slice(0, 10);
+const istDayStart = () => { const d = new Date(Date.now() + IST); d.setUTCHours(0, 0, 0, 0); return new Date(d.getTime() - IST); };
+const istMonthStart = () => { const d = new Date(Date.now() + IST); d.setUTCDate(1); d.setUTCHours(0, 0, 0, 0); return new Date(d.getTime() - IST); };
+
+// storeManager / admin mattum
+const reportOnly = (req, res, next) => {
+    const r = req.user?.role;
+    if (r === "storeManager" || r === "admin") return next();
+    res.status(403).json({ message: "Report access only" });
+};
+
+const s = (v) => String(v ?? "").trim();
+const escapeRegex = (x) => String(x).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const LOCKED = ["taken", "completed", "cancelled", "expired"];
+
+function parse(b) {
+    const name = s(b.name);
+    const contact = s(b.contact).replace(/\D/g, "");
+    const district = s(b.district);
+    const taluk = s(b.taluk);
+    if (!name) return { error: "Customer name required" };
+    if (name.length < 2 || !/^[\p{L}\p{M} .'-]+$/u.test(name)) return { error: "Enter a valid customer name (letters only)" };
+    if (!/^[6-9]\d{9}$/.test(contact)) return { error: "Enter a valid 10-digit mobile number (starts with 6-9)" };
+    if (!district) return { error: "District required" };
+    if (!taluk) return { error: "Taluk required" };
+    const email = s(b.email);
+    if (!email) return { error: "Email ID required" };
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return { error: "Enter a valid email ID" };
+    if (!s(b.make)) return { error: "Make required" };
+    if (!s(b.model)) return { error: "Model required" };
+
+    const mode = b.deliveryMode === "walkin" ? "walkin" : "courier";
+    let expectedDate = null;
+    if (mode === "walkin") {
+        const d = new Date(`${s(b.expectedDate)}T00:00:00.000Z`);   // date-only, timezone shift aagaadhu
+        if (!s(b.expectedDate) || isNaN(d)) return { error: "Expected visit date required for Walk-in" };
+        if (s(b.expectedDate) < istToday()) return { error: "Expected visit date cannot be in the past" };
+        expectedDate = d;
+    }
+
+    const amt = Number(b.approxAmount);
+    if (!s(b.approxAmount) || isNaN(amt) || amt <= 0) return { error: "Approx amount is required (greater than 0)" };
+    if (amt > 1000000) return { error: "Approx amount looks too high" };
+
+    const issues = Array.isArray(b.visualIssues) ? b.visualIssues.map(s).filter(Boolean) : [];
+    if (issues.length === 0) return { error: "Select at least one issue" };
+
+    return {
+        data: {
+            customer: { name, contact, district, taluk, email: s(b.email) },
+            device: { make: s(b.make), model: s(b.model) },
+            visualIssues: issues,
+            approxAmount: amt,
+            deliveryMode: mode,
+            expectedDate,
+        },
+    };
+}
+
+// draft / awaiting decide pannum
+const calcStatus = (e) => {
+    if (LOCKED.includes(e.status)) return e.status;
+    if (e.deliveryMode === "walkin") return e.expectedDate ? "awaiting" : "draft";
+    return e.pod?.url && e.courierName ? "awaiting" : "draft";
+};
+
+// Optional "Transfer to Store": blank = telecaller's own store
+async function resolveStore(req, transferStoreId) {
+    const own = String(storeScope.stampId(req));
+    const target = s(transferStoreId);
+    if (!target || target === own) return { storeId: own, fromStoreId: null };
+    if (!mongoose.isValidObjectId(target)) return { error: "Invalid store" };
+    const st = await Store.findOne({ _id: target, active: true }).select("_id").lean();
+    if (!st) return { error: "Selected store is not available" };
+    return { storeId: st._id, fromStoreId: own };
+}
+
+async function findMine(req, res) {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+        res.status(400).json({ message: "Invalid id" });
+        return null;
+    }
+    const e = await Entry.findOne({ _id: req.params.id, telecallerId: req.user.userId });
+    if (!e) {
+        res.status(404).json({ message: "Entry not found" });
+        return null;
+    }
+    if (e.receivedAt) {
+    res.status(400).json({ message: "Already received, so it can no longer be changed" });
+    return null;
+  }
+  return e;
+}
+
+/* ================= CREATE ================= */
+router.post("/", teleOnly, async (req, res) => {
+    try {
+        const { error, data } = parse(req.body);
+        if (error) return res.status(400).json({ message: error });
+
+        // Same number-ku already active entry irundha warn (force = true na skip)
+        if (!req.body.force) {
+            const dup = await Entry.findOne({
+                "customer.contact": data.customer.contact,
+                status: { $in: ["draft", "awaiting", "taken"] },
+            }).select("serialNo status telecallerName storeId").populate("storeId", "name").lean();   // all stores
+            if (dup) {
+                return res.status(409).json({
+                    duplicate: true,
+                    message: `Active entry already exists for this number (S.No ${dup.serialNo} by ${dup.telecallerName || "telecaller"}, ${dup.status}).`,
+                    storeName: dup.storeId?.name || "Main Store",
+                });
+            }
+        }
+
+        const me = await User.findById(req.user.userId).select("name username").lean();
+        // Already job sheet irukkura customer-aa? (warn mattum, confirm panna create aagum)
+        if (!req.body.force) {
+            const old = await JobSheet.findOne({ "customer.contact": data.customer.contact })   // all stores
+                .select("jobSheetNo customer.name storeId").populate("storeId", "name").sort({ _id: -1 }).lean();
+            if (old) {
+                return res.status(409).json({
+                    duplicate: true,
+                    message: `Existing customer: this number already has Job Sheet ${old.jobSheetNo} (${old.customer?.name || "customer"}).`,
+                    storeName: old.storeId?.name || "Main Store",
+                });
+            }
+        }
+
+        const st = await resolveStore(req, req.body.transferStoreId);
+        if (st.error) return res.status(400).json({ message: st.error });
+
+
+        const counter = await Entry.Counter.findOneAndUpdate(
+            { userId: req.user.userId },
+            { $inc: { last: 1 } },
+            { new: true, upsert: true }
+        );
+
+        const entry = new Entry({
+            ...data,
+            serialNo: counter.last,
+            telecallerId: req.user.userId,
+            telecallerName: me?.name || me?.username || "",
+            storeId: storeScope.stampId(req),
+            fromStoreId: st.fromStoreId,
+            status: "draft",
+        });
+        entry.status = calcStatus(entry);
+        await entry.save();
+        res.status(201).json(entry);
+    } catch (err) {
+        res.status(500).json({ message: err.message });
+    }
+});
+
+/* ================= LIST (tabs + counts) ================= */
+router.get("/mine", teleOrAdmin, async (req, res) => {
+    try {
+        const base = req.user.role === "telecaller"
+            ? { telecallerId: req.user.userId }
+            : storeScope.cond(req);
+
+        const TABS = {
+            draft: ["draft"],
+            awaiting: ["awaiting", "taken"],
+            completed: ["completed"],
+        };
+        const tab = TABS[req.query.tab] ? req.query.tab : "draft";
+
+        // 15 naal-ku mela POD varaadha drafts auto-cancel (list clean-aa irukka)
+        if (req.user.role === "telecaller") {
+            await Entry.updateMany(
+                { telecallerId: req.user.userId, status: "draft", createdAt: { $lt: new Date(Date.now() - 15 * 86400000) } },
+                { $set: { status: "cancelled", cancelledAt: new Date() } }
+            );
+        }
+
+        const q = s(req.query.q);
+        const filter = { ...base, status: { $in: TABS[tab] } };
+        if (tab === "completed" && (isYmd(req.query.from) || isYmd(req.query.to))) {
+            filter.completedAt = {};
+            if (isYmd(req.query.from)) filter.completedAt.$gte = istStart(req.query.from);
+            if (isYmd(req.query.to)) filter.completedAt.$lte = istEnd(req.query.to);
+        }
+        if (q) {
+            const rx = new RegExp(escapeRegex(q), "i");
+            filter.$or = [{ "customer.name": rx }, { "customer.contact": rx }];
+        }
+
+        const [items, draft, awaiting, completed] = await Promise.all([
+            Entry.find(filter).populate("storeId", "name").populate("fromStoreId", "name").sort({ createdAt: tab === "draft" ? 1 : -1 }).limit(300).lean(),   // draft: romba pazhaya first
+            Entry.countDocuments({ ...base, status: { $in: TABS.draft } }),
+            Entry.countDocuments({ ...base, status: { $in: TABS.awaiting } }),
+            Entry.countDocuments({ ...base, status: { $in: TABS.completed } }),
+        ]);
+
+        const [today, month] = await Promise.all([
+            Entry.countDocuments({ ...base, status: "completed", completedAt: { $gte: istDayStart() } }),
+            Entry.countDocuments({ ...base, status: "completed", completedAt: { $gte: istMonthStart() } }),
+        ]);
+
+        res.json({ items, counts: { draft, awaiting, completed }, stats: { today, month } });
+    } catch (err) {
+        res.status(500).json({ message: err.message });
+    }
+});
+
+/* ================= STORES (for "Transfer to Store" dropdown) ================= */
+router.get("/stores", teleOrAdmin, async (req, res) => {
+    try {
+        const stores = await Store.find({ active: true }).select("name isDefault").sort({ isDefault: -1, name: 1 }).lean();
+        res.json({ stores, myStoreId: String(storeScope.stampId(req) || "") });
+    } catch (err) {
+        res.status(500).json({ message: err.message });
+    }
+});
+
+/* ================= EDIT (draft / awaiting mattum) ================= */
+router.put("/:id", teleOnly, async (req, res) => {
+    try {
+        const e = await findMine(req, res);
+        if (!e) return;
+        if (LOCKED.includes(e.status)) {
+            return res.status(400).json({ message: "This entry can no longer be edited" });
+        }
+        const { error, data } = parse(req.body);
+        if (error) return res.status(400).json({ message: error });
+
+        e.customer = data.customer;
+        e.device = data.device;
+        e.visualIssues = data.visualIssues;
+        e.approxAmount = data.approxAmount;
+        e.deliveryMode = data.deliveryMode;
+
+        // Transfer to Store (blank = own store); only Draft / Awaiting can reach here (LOCKED check above)
+        const st = await resolveStore(req, req.body.transferStoreId);
+        if (st.error) return res.status(400).json({ message: st.error });
+        e.storeId = st.storeId;
+        e.fromStoreId = st.fromStoreId;
+
+        e.expectedDate = data.expectedDate;
+        e.status = calcStatus(e);
+        await e.save();
+        res.json(e);
+    } catch (err) {
+        res.status(500).json({ message: err.message });
+    }
+});
+
+/* ================= POD UPLOAD (courier) ================= */
+router.put("/:id/pod", teleOnly, (req, res) => {
+    upload.single("pod")(req, res, async (uploadErr) => {
+        if (uploadErr) return res.status(400).json({ message: uploadErr.message });
+        try {
+            const e = await findMine(req, res);
+            if (!e) return;
+            if (LOCKED.includes(e.status)) {
+                return res.status(400).json({ message: "This entry can no longer be changed" });
+            }
+            if (e.deliveryMode !== "courier") {
+                return res.status(400).json({ message: "POD is only for Courier entries" });
+            }
+
+            const courierName = s(req.body.courierName);
+            const awb = s(req.body.awb);
+            if (!courierName) return res.status(400).json({ message: "Courier name required" });
+            if (awb && !/^[A-Za-z0-9-]{6,30}$/.test(awb)) return res.status(400).json({ message: "AWB must be 6-30 letters / numbers" });
+            if (!req.file && !e.pod?.url) return res.status(400).json({ message: "POD image required" });
+
+            e.courierName = courierName;
+            e.awb = awb;
+            if (req.file) {
+                e.pod = { url: req.file.path || req.file.location, public_id: req.file.filename || req.file.public_id };
+                e.podAt = new Date();
+            }
+            e.status = calcStatus(e);
+            await e.save();
+            res.json(e);
+        } catch (err) {
+            res.status(500).json({ message: err.message });
+        }
+    });
+});
+
+/* ================= RE-SCHEDULE (walk-in date aachu, thirumba contact pannina appuram) ================= */
+router.put("/:id/reschedule", teleOnly, async (req, res) => {
+    try {
+        const e = await findMine(req, res);
+        if (!e) return;
+        if (e.status !== "awaiting" || e.deliveryMode !== "walkin") {
+            return res.status(400).json({ message: "Only Awaiting Walk-in entries can be re-scheduled" });
+        }
+        const date = s(req.body.expectedDate);
+        if (!isYmd(date)) return res.status(400).json({ message: "Select a valid date" });
+        if (date < istToday()) return res.status(400).json({ message: "Date cannot be in the past" });
+
+        e.expectedDate = new Date(`${date}T00:00:00.000Z`);
+        await e.save();
+        res.json(e);
+    } catch (err) {
+        res.status(500).json({ message: err.message });
+    }
+});
+
+/* ================= CANCEL ================= */
+router.put("/:id/cancel", teleOnly, async (req, res) => {
+    try {
+        const e = await findMine(req, res);
+        if (!e) return;
+        if (!["draft", "awaiting"].includes(e.status)) {
+            return res.status(400).json({ message: "Only Draft / Awaiting entries can be cancelled" });
+        }
+        e.status = "cancelled";
+        e.cancelledAt = new Date();
+        await e.save();
+        res.json({ message: "Cancelled" });
+    } catch (err) {
+        res.status(500).json({ message: err.message });
+    }
+});
+
+// Pending (not yet taken) leads: ready to take vs courier still in transit
+async function pendingSummary(req) {
+    const base = { ...storeScope.cond(req), status: "awaiting", takenBy: null };
+    const [courierTransit, courierReady, walkinReady] = await Promise.all([
+        Entry.countDocuments({ ...base, deliveryMode: "courier", receivedAt: null }),
+        Entry.countDocuments({ ...base, deliveryMode: "courier", receivedAt: { $ne: null } }),
+        Entry.countDocuments({ ...base, deliveryMode: "walkin" }),
+    ]);
+    return { courierTransit, courierReady, walkinReady, pending: courierTransit + courierReady + walkinReady };
+}
+
+
+/* ================= BILLING: BADGE COUNT ================= */
+router.get("/badge", billingOnly, async (req, res) => {
+    try {
+        const count = await Entry.countDocuments({
+            ...storeScope.cond(req), status: "awaiting", takenBy: null,
+        });
+        res.json({ count });
+    } catch (err) {
+        res.status(500).json({ message: err.message });
+    }
+});
+
+/* ================= BILLING: QUEUE (Courier / Walk-in tabs) ================= */
+router.get("/queue", billingOnly, async (req, res) => {
+    try {
+        const base = storeScope.cond(req);
+        const visible = {
+            $or: [
+                { status: "awaiting", takenBy: null },
+                { status: "taken", takenBy: req.user.userId },     // ennoda taken leads
+            ],
+        };
+        const mode = req.query.mode === "walkin" ? "walkin" : "courier";
+        // storeManager / admin: yaar take pannirundhaalum paakkalaam (stuck lead release panna)
+        if (req.user.role !== "user") visible.$or[1] = { status: "taken" };
+
+        const [items, courier, walkin] = await Promise.all([
+            Entry.find({ ...base, ...visible, deliveryMode: mode }).populate("fromStoreId", "name").populate("fromStoreId", "name")
+                .sort(mode === "walkin" ? { expectedDate: 1, createdAt: 1 } : { receivedAt: -1, podAt: 1 })
+                .limit(300).lean(),
+            Entry.countDocuments({ ...base, ...visible, deliveryMode: "courier" }),
+            Entry.countDocuments({ ...base, ...visible, deliveryMode: "walkin" }),
+        ]);
+        res.json({
+            items: items.map((e) => ({ ...e, isMine: String(e.takenBy) === String(req.user.userId) })),
+            counts: { courier, walkin },
+            summary: await pendingSummary(req),
+        });
+    } catch (err) {
+        res.status(500).json({ message: err.message });
+    }
+});
+
+/* ================= BILLING: COURIER RECEIVED ================= */
+// Received: billing person OR the telecaller who created the entry
+const receiveRoles = (req, res, next) => {
+  const r = req.user?.role;
+  if (["telecaller", "user", "storeManager", "admin"].includes(r)) return next();
+  res.status(403).json({ message: "Not allowed" });
+};
+const nameOf = async (req) => {
+  const u = await User.findById(req.user.userId).select("name username").lean();
+  return u?.name || u?.username || "";
+};
+
+
+router.put("/:id/received", receiveRoles, async (req, res) => {
+    try {
+        if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: "Invalid id" });
+        const e = await Entry.findOneAndUpdate(
+            { _id: req.params.id, ...(req.user.role === "telecaller" ? { telecallerId: req.user.userId } : storeScope.cond(req)), status: "awaiting", deliveryMode: "courier", receivedAt: null },
+            { $set: { receivedAt: new Date(), receivedBy: req.user.userId, receivedByName: await nameOf(req) } },
+            { new: true }
+        );
+        if (!e) return res.status(409).json({ message: "Already received or not available" });
+        res.json(e);
+    } catch (err) {
+        res.status(500).json({ message: err.message });
+    }
+});
+
+/* ================= BILLING: TAKE THIS LEAD (atomic lock) ================= */
+router.put("/:id/take", billingOnly, async (req, res) => {
+    try {
+        if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: "Invalid id" });
+        const me = await User.findById(req.user.userId).select("name username").lean();
+
+        const e = await Entry.findOneAndUpdate(
+            { _id: req.params.id, ...storeScope.cond(req), status: "awaiting", takenBy: null, ...READY },
+            { $set: { status: "taken", takenBy: req.user.userId, takenByName: me?.name || me?.username || "", takenAt: new Date() } },
+            { new: true }
+        );
+        if (e) return res.json(e);
+
+        // Already ennoda-aa? (double click / refresh)
+        const mine = await Entry.findOne({ _id: req.params.id, status: "taken", takenBy: req.user.userId });
+        if (mine) return res.json(mine);
+
+        res.status(409).json({ message: "This lead was already taken by someone else (or is not ready yet)" });
+    } catch (err) {
+        res.status(500).json({ message: err.message });
+    }
+});
+
+/* ================= BILLING: RELEASE (save pannaama vittaa) ================= */
+router.put("/:id/release", billingOnly, async (req, res) => {
+    try {
+        if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: "Invalid id" });
+        const r = req.user.role;
+        const filter = { _id: req.params.id, ...storeScope.cond(req), status: "taken" };
+        if (r === "user") filter.takenBy = req.user.userId;      // storeManager / admin yaar lead-um release pannalaam
+
+        const e = await Entry.findOneAndUpdate(
+            filter,
+            { $set: { status: "awaiting", takenBy: null, takenByName: "", takenAt: null } },
+            { new: true }
+        );
+        if (!e) return res.status(409).json({ message: "Lead cannot be released" });
+        res.json(e);
+    } catch (err) {
+        res.status(500).json({ message: err.message });
+    }
+});
+
+/* ================= REPORT (storeManager / admin) ================= */
+// Report scope: entries currently in my store + entries transferred out from my store
+const reportScope = (req) => {
+    const sc = req.scope;
+    if (!sc || sc.all) return {};
+    return { $or: [storeScope.cond(req), { fromStoreId: sc.storeId }] };
+};
+
+const reportRange = (q) => ({
+    $gte: isYmd(q.from) ? istStart(q.from) : istMonthStart(),
+    $lte: isYmd(q.to) ? istEnd(q.to) : new Date(),
+});
+
+router.get("/report", reportOnly, async (req, res) => {
+    try {
+        const rows = await Entry.find({ ...reportScope(req), createdAt: reportRange(req.query) })
+            .select("telecallerId telecallerName status createdAt completedAt")
+            .limit(20000).lean();
+
+        const map = new Map();
+        for (const e of rows) {
+            const k = String(e.telecallerId);
+            const r = map.get(k) || { telecallerId: k, telecaller: e.telecallerName || "—", entries: 0, draft: 0, awaiting: 0, completed: 0, cancelled: 0, totalDays: 0 };
+            r.entries++;
+            if (e.status === "draft") r.draft++;
+            else if (e.status === "awaiting" || e.status === "taken") r.awaiting++;
+            else if (e.status === "completed") {
+                r.completed++;
+                if (e.completedAt) r.totalDays += (new Date(e.completedAt) - new Date(e.createdAt)) / 86400000;
+            } else r.cancelled++;                       // cancelled / expired
+            map.set(k, r);
+        }
+
+        const pct = (a, b) => (b ? Math.round((a * 1000) / b) / 10 : 0);
+        const list = [...map.values()]
+            .map((r) => ({
+                telecallerId: r.telecallerId, telecaller: r.telecaller, entries: r.entries, draft: r.draft,
+                awaiting: r.awaiting, completed: r.completed, cancelled: r.cancelled,
+                conversion: pct(r.completed, r.entries),
+                avgDays: r.completed ? Math.round((r.totalDays / r.completed) * 10) / 10 : 0,
+            }))
+            .sort((a, b) => b.completed - a.completed);
+
+        const totals = list.reduce((t, r) => ({
+            entries: t.entries + r.entries, draft: t.draft + r.draft, awaiting: t.awaiting + r.awaiting,
+            completed: t.completed + r.completed, cancelled: t.cancelled + r.cancelled,
+        }), { entries: 0, draft: 0, awaiting: 0, completed: 0, cancelled: 0 });
+        totals.conversion = pct(totals.completed, totals.entries);
+
+        res.json({ rows: list, totals });
+    } catch (err) {
+        res.status(500).json({ message: err.message });
+    }
+});
+
+router.get("/report/entries", reportOnly, async (req, res) => {
+    try {
+        if (!mongoose.isValidObjectId(req.query.telecallerId)) return res.status(400).json({ message: "Invalid telecaller" });
+        const items = await Entry.find({
+            ...reportScope(req), telecallerId: req.query.telecallerId, createdAt: reportRange(req.query),
+        })
+            .select("serialNo customer device deliveryMode status createdAt jobSheetNo")
+            .sort({ createdAt: -1 }).limit(500).lean();
+        res.json({ items });
+    } catch (err) {
+        res.status(500).json({ message: err.message });
+    }
+});
+
+
+/* ================= BILLING: ONE LEAD (Job Sheet prefill) ================= */
+router.get("/:id", billingOnly, async (req, res) => {
+    try {
+        if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: "Invalid id" });
+        const filter = { _id: req.params.id, ...storeScope.cond(req), status: "taken" };
+        if (req.user.role === "user") filter.takenBy = req.user.userId;
+        const e = await Entry.findOne(filter).lean();
+        if (!e) return res.status(404).json({ message: "Lead is not available (already saved, released or taken by someone else)" });
+        res.json(e);
+    } catch (err) {
+        res.status(500).json({ message: err.message });
+    }
+});
+
+
+module.exports = router;
