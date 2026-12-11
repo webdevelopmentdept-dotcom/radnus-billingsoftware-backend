@@ -29,7 +29,7 @@ router.get("/relieved-reps", async (req, res) => {
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
-});  
+});
 
 const TAB_OF = {
   delivered: "delivered", delivered_nrna: "delivered",
@@ -61,7 +61,7 @@ const baseFields = (job, scenario) => ({
   jobSheetNo: job.jobSheetNo,
   scenario,
   statusAtCall: job.device?.mobileStatus || "",
-  storeId: job.storeId, 
+  storeId: job.storeId,
   customerName: job.customer?.name || "",
   contact: job.customer?.contact || "",
   phone: normalizePhone(job.customer?.contact),
@@ -94,8 +94,8 @@ router.get("/queue", async (req, res) => {
       if (!isNaN(t) && t < createdAt.$lte) createdAt.$lte = t;
     }
 
-    const jobs = await JobSheet.find(storeScope.and(req, { createdAt })).select("storeId")  
-      .select("jobSheetNo customer.name customer.contact device.make device.model device.mobileStatus service.engineer service.serviceRep service.dealer service.deliveryDate isCancelled createdAt visualIssues")
+    const jobs = await JobSheet.find(storeScope.and(req, { createdAt })).select("storeId")
+      .select("jobSheetNo customer.name customer.contact device.make device.model device.mobileStatus service.engineer service.serviceRep service.dealer service.deliveryDate isCancelled createdAt visualIssues rebillPending rebillHistory.rebilledAt rebillHistory.rebilledBy rebillHistory.status rebillHistory.income rebillHistory.deliveryDate rebillHistory.engineer rebillHistory.serviceRep")
       .lean();
 
     const ids = jobs.map((j) => j._id);
@@ -164,6 +164,8 @@ router.get("/queue", async (req, res) => {
         engineer: j.service?.engineer || "", serviceRep: j.service?.serviceRep || "",
         deliveryDate: j.service?.deliveryDate || null,
         attempts: fb?.callAttempts?.length || 0,
+        rebills: j.rebillHistory || [],
+        rebillPending: !!j.rebillPending,
         nextCallAt: fb?.nextCallAt || null,
       });
       groups[key].oldestDays = Math.max(groups[key].oldestDays, daysOld);
@@ -232,8 +234,8 @@ router.get("/history", async (req, res) => {
     const rx = phoneRegex(digits);
     if (!rx) return res.json({ phone: digits, names: [], visitCount: 0, jobs: [], feedbacks: [] });
 
-    const jobs = await JobSheet.find(storeScope.and(req, { $or: [{ "customer.contact": rx }, { "customer.altContact": rx }] })).select("storeId") 
-      .select("jobSheetNo customer.name device.make device.model device.mobileStatus visualIssues service.engineer service.serviceRep service.deliveryDate isCancelled createdAt")
+    const jobs = await JobSheet.find(storeScope.and(req, { $or: [{ "customer.contact": rx }, { "customer.altContact": rx }] })).select("storeId")
+      .select("jobSheetNo customer.name device.make device.model device.mobileStatus visualIssues service.engineer service.serviceRep service.deliveryDate isCancelled createdAt rebillPending rebillHistory.rebilledAt rebillHistory.rebilledBy rebillHistory.status rebillHistory.income rebillHistory.deliveryDate rebillHistory.engineer rebillHistory.serviceRep")
       .sort({ createdAt: -1 }).lean();
 
     // Repeat issue: same device + same issue, 90 naal kulla
@@ -250,7 +252,7 @@ router.get("/history", async (req, res) => {
     });
 
 
-    const feedbacks = await Feedback.find({ phone: digits, state: "done", ...storeScope.cond(req) }) 
+    const feedbacks = await Feedback.find({ phone: digits, state: "done", ...storeScope.cond(req) })
       .select("jobSheetNo scenario rating flags comments collectedBy collectedAt answers")
       .sort({ collectedAt: -1 }).lean();
 
@@ -644,12 +646,77 @@ router.get("/summary", adminOnly, async (req, res) => {
   }
 });
 
+
+/* ============ LOOKUP: job number search + "yen queue-la illa" reason ============ */
+router.get("/lookup", async (req, res) => {
+  try {
+    const sq = String(req.query.q || "").trim();
+    if (!sq) return res.json([]);
+    const esc = sq.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const jobs = await JobSheet.find(storeScope.and(req, { jobSheetNo: new RegExp(`(^|-)${esc}$`, "i") }))
+      .select("jobSheetNo customer.name customer.contact device.make device.model device.mobileStatus service.deliveryDate isCancelled createdAt")
+      .limit(10).lean();
+
+    const now = Date.now();
+    const out = [];
+    for (const j of jobs) {
+      const scenario = getScenario(j);
+      const phone = normalizePhone(j.customer?.contact);
+      const fb = await Feedback.findOne({ jobSheet: j._id, scenario }).select("state nextCallAt").lean();
+      const reasons = [];
+
+      const ageDays = Math.floor((now - new Date(j.createdAt).getTime()) / DAY);
+      if (ageDays < CFG.MIN_AGE_DAYS) reasons.push(`Job sheet is only ${ageDays} day(s) old (needs ${CFG.MIN_AGE_DAYS}+ days)`);
+
+      const dDate = j.service?.deliveryDate ? new Date(j.service.deliveryDate).getTime() : null;
+      if (scenario.startsWith("delivered") && dDate && dDate > now - CFG.DELIVERY_GAP_DAYS * DAY)
+        reasons.push(`Delivered recently (waiting ${CFG.DELIVERY_GAP_DAYS} days after delivery)`);
+
+      if (fb && ["done", "unreachable", "skipped", "internal"].includes(fb.state))
+        reasons.push(`Feedback already marked "${fb.state}" (check Done tab)`);
+
+      if (fb?.nextCallAt && new Date(fb.nextCallAt).getTime() > now)
+        reasons.push(`Call back scheduled for ${new Date(fb.nextCallAt).toLocaleString("en-IN")}`);
+
+      if (phone) {
+        if (await Feedback.exists({ phone, doNotCall: true })) reasons.push("Customer is marked Do-not-call");
+        if (await FeedbackExclude.exists({ phone })) reasons.push("Phone is in the Exclude list");
+        const recent = await Feedback.findOne({ phone, state: "done", collectedAt: { $gte: new Date(now - CFG.COOLDOWN_DAYS * DAY) } }).select("collectedAt").lean();
+        if (recent) reasons.push(`This customer's feedback was collected recently (${CFG.COOLDOWN_DAYS}-day cooldown)`);
+      } else {
+        reasons.push("No valid phone number on this job sheet");
+      }
+
+      out.push({
+        jobSheetNo: j.jobSheetNo,
+        customerName: j.customer?.name || "-",
+        contact: j.customer?.contact || "",
+        device: `${j.device?.make || ""} ${j.device?.model || ""}`.trim(),
+        status: j.device?.mobileStatus || "",
+        scenario,
+        tab: TAB_OF[scenario],
+        inQueue: reasons.length === 0,
+        reasons,
+      });
+    }
+    res.json(out);
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
 /* ============ DONE / INTERNAL / SKIPPED / UNREACHABLE ============ */
 router.get("/done", async (req, res) => {
   try {
-    const filter = doneFilter(req);
+        let filter = doneFilter(req);
+    const sq = String(req.query.q || "").trim();
+    if (sq) {
+      const esc = sq.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const rx = new RegExp(esc, "i");
+      filter = { $and: [filter, { $or: [{ jobSheetNo: rx }, { customerName: rx }, { phone: rx }, { contact: rx }] }] };
+    }
     const list = await Feedback.find(filter)
-      .sort({ updatedAt: -1 }).limit(150)
+      .sort({ updatedAt: -1 }).limit(sq ? 500 : 150)
       .select("jobSheetNo storeId customerName scenario rating flags state skipReason collectedBy updatedAt callAttempts")
     res.json(list);
   } catch (err) {
@@ -664,7 +731,7 @@ router.get("/attempts", async (req, res) => {
       state: "open",
       "callAttempts.0": { $exists: true },
     };
-    let filter = { ...base, ...storeScope.cond(req) }; 
+    let filter = { ...base, ...storeScope.cond(req) };
     if (req.user.role !== "admin") {
       const me = actorOf(req);
       filter = { ...filter, "callAttempts.by": me.name };
@@ -787,7 +854,7 @@ router.post("/internal", async (req, res) => {
         if (CFG.MAX_AGE_DAYS > 0) range.$gte = new Date(now - CFG.MAX_AGE_DAYS * DAY);
         const more = await JobSheet.find({
           "customer.contact": rx,
-          ...storeScope.cond(req), 
+          ...storeScope.cond(req),
           createdAt: range,
         }).select("_id").lean();
         more.forEach((m) => idSet.add(String(m._id)));
