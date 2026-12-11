@@ -118,8 +118,10 @@ app.use("/api", (req, res, next) => {
   const p = req.path;
   const own = /^\/telecaller(\/|$)/.test(p);
   const masterRead = req.method === "GET" && /^\/(makes|models|faults|districts|taluks)(\/|$)/.test(p);
-  const storeRead = req.method === "GET" && p === "/stores/mine";
-  if (own || masterRead || storeRead) return next();
+    const storeRead = req.method === "GET" && p === "/stores/mine";
+  // telecaller can add new make / model / fault (same master lists the job sheet uses)
+  const masterAdd = req.method === "POST" && /^\/(makes|models|faults)\/?$/.test(p);
+    if (own || masterRead || storeRead || masterAdd) return next();
   res.status(403).json({ message: "Not allowed for your role" });
 });
 

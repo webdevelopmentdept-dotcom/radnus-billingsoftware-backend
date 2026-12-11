@@ -73,8 +73,8 @@ function parse(b) {
     if (!district) return { error: "District required" };
     if (!taluk) return { error: "Taluk required" };
     const email = s(b.email);
-    if (!email) return { error: "Email ID required" };
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return { error: "Enter a valid email ID" };
+    // Email optional
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return { error: "Enter a valid email ID" };
     if (!s(b.make)) return { error: "Make required" };
     if (!s(b.model)) return { error: "Model required" };
 
@@ -135,10 +135,10 @@ async function findMine(req, res) {
         return null;
     }
     if (e.receivedAt) {
-    res.status(400).json({ message: "Already received, so it can no longer be changed" });
-    return null;
-  }
-  return e;
+        res.status(400).json({ message: "Already received, so it can no longer be changed" });
+        return null;
+    }
+    return e;
 }
 
 /* ================= CREATE ================= */
@@ -276,6 +276,9 @@ router.put("/:id", teleOnly, async (req, res) => {
         const { error, data } = parse(req.body);
         if (error) return res.status(400).json({ message: error });
 
+        if (e.receivedAt && data.deliveryMode !== "courier") {
+            return res.status(400).json({ message: "Courier already received - cannot change to Walk-in" });
+        }
         e.customer = data.customer;
         e.device = data.device;
         e.visualIssues = data.visualIssues;
@@ -427,13 +430,13 @@ router.get("/queue", billingOnly, async (req, res) => {
 /* ================= BILLING: COURIER RECEIVED ================= */
 // Received: billing person OR the telecaller who created the entry
 const receiveRoles = (req, res, next) => {
-  const r = req.user?.role;
-  if (["telecaller", "user", "storeManager", "admin"].includes(r)) return next();
-  res.status(403).json({ message: "Not allowed" });
+    const r = req.user?.role;
+    if (["telecaller", "user", "storeManager", "admin"].includes(r)) return next();
+    res.status(403).json({ message: "Not allowed" });
 };
 const nameOf = async (req) => {
-  const u = await User.findById(req.user.userId).select("name username").lean();
-  return u?.name || u?.username || "";
+    const u = await User.findById(req.user.userId).select("name username").lean();
+    return u?.name || u?.username || "";
 };
 
 
