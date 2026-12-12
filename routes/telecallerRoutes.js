@@ -70,36 +70,40 @@ function parse(b) {
     if (!name) return { error: "Customer name required" };
     if (name.length < 2 || !/^[\p{L}\p{M} .'-]+$/u.test(name)) return { error: "Enter a valid customer name (letters only)" };
     if (!/^[6-9]\d{9}$/.test(contact)) return { error: "Enter a valid 10-digit mobile number (starts with 6-9)" };
-    if (!district) return { error: "District required" };
-    if (!taluk) return { error: "Taluk required" };
+    const full = b.deliveryMode !== "walkin";   // walk-in: only name + phone mandatory
+    if (full && !district) return { error: "District required" };
+    if (full && !taluk) return { error: "Taluk required" };
     const email = s(b.email);
     // Email optional
     if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return { error: "Enter a valid email ID" };
-    if (!s(b.make)) return { error: "Make required" };
-    if (!s(b.model)) return { error: "Model required" };
+    if (full && !s(b.make)) return { error: "Make required" };
+    if (full && !s(b.model)) return { error: "Model required" };
 
     const mode = b.deliveryMode === "walkin" ? "walkin" : "courier";
     let expectedDate = null;
     if (mode === "walkin") {
-        const d = new Date(`${s(b.expectedDate)}T00:00:00.000Z`);   // date-only, timezone shift aagaadhu
-        if (!s(b.expectedDate) || isNaN(d)) return { error: "Expected visit date required for Walk-in" };
-        if (s(b.expectedDate) < istToday()) return { error: "Expected visit date cannot be in the past" };
+        const dStr = s(b.expectedDate) || istToday();   // blank = today
+        const d = new Date(`${dStr}T00:00:00.000Z`);  // date-only, timezone shift aagaadhu
+        if (isNaN(d)) return { error: "Invalid visit date" };
+        if (dStr < istToday()) return { error: "Expected visit date cannot be in the past" };
         expectedDate = d;
     }
 
     const amt = Number(b.approxAmount);
-    if (!s(b.approxAmount) || isNaN(amt) || amt <= 0) return { error: "Approx amount is required (greater than 0)" };
+    if (full || s(b.approxAmount)) {
+        if (!s(b.approxAmount) || isNaN(amt) || amt <= 0) return { error: "Approx amount is required (greater than 0)" };
+    }
     if (amt > 1000000) return { error: "Approx amount looks too high" };
 
     const issues = Array.isArray(b.visualIssues) ? b.visualIssues.map(s).filter(Boolean) : [];
-    if (issues.length === 0) return { error: "Select at least one issue" };
+        if (full && issues.length === 0) return { error: "Select at least one issue" };
 
     return {
         data: {
             customer: { name, contact, district, taluk, email: s(b.email) },
             device: { make: s(b.make), model: s(b.model) },
             visualIssues: issues,
-            approxAmount: amt,
+            approxAmount: isNaN(amt) ? 0 : amt,
             deliveryMode: mode,
             expectedDate,
         },
