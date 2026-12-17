@@ -338,6 +338,8 @@ router.post("/", upload.single("idProofImage"), async (req, res) => {
       }
     }
 
+    
+
     // ✅ WhatsApp status message on initial save (e.g. Device Status = "Received").
     // Fire-and-forget: doesn't block the response, doesn't fail the save if WhatsApp errors.
     if (newJob.customer?.contact && newJob.device?.mobileStatus) {
