@@ -91,6 +91,8 @@ const JobSheetSchema = new mongoose.Schema({
   device: {
     make: String, model: String, imei: String,
     warranty: String, pattern: String, mobileStatus: String,
+    nrnaReason: { type: String, default: "" },   // Delivered NR/NA reason
+    nrnaNote: { type: String, default: "" },
   },
 
   physicalCondition: [String],

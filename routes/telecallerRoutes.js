@@ -253,7 +253,29 @@ router.get("/mine", teleOrAdmin, async (req, res) => {
             Entry.countDocuments({ ...base, status: "completed", completedAt: { $gte: istMonthStart() } }),
         ]);
 
-        res.json({ items, counts: { draft, awaiting, completed }, stats: { today, month } });
+        // Job sheet-la "Delivered NR/NA" aana entries-ah returned nu mark pannu (compute-on-read, stale aagaadhu)
+const jsIds = items.filter((x) => x.jobSheetId).map((x) => x.jobSheetId);
+if (jsIds.length) {
+    const jobs = await JobSheet.find({ _id: { $in: jsIds } })
+        .select("device.mobileStatus device.nrnaReason device.nrnaNote").lean();
+    const jm = new Map(jobs.map((j) => [String(j._id), j]));
+    for (const it of items) {
+        const j = it.jobSheetId ? jm.get(String(it.jobSheetId)) : null;
+        it.jobStatus = j?.device?.mobileStatus || "";
+        it.returned = !!j && j.device?.mobileStatus === "Delivered NR/NA";
+        it.returnReason = it.returned ? (j.device?.nrnaReason || "") : "";
+        it.returnNote = it.returned ? (j.device?.nrnaNote || "") : "";
+    }
+}
+
+// Indha maasam completed aana leads-la evlo return aachu
+const monthIds = (await Entry.find({ ...base, status: "completed", completedAt: { $gte: istMonthStart() } })
+    .select("jobSheetId").lean()).map((x) => x.jobSheetId).filter(Boolean);
+const returnedMonth = monthIds.length
+    ? await JobSheet.countDocuments({ _id: { $in: monthIds }, "device.mobileStatus": "Delivered NR/NA" })
+    : 0;
+
+res.json({ items, counts: { draft, awaiting, completed }, stats: { today, month, returnedMonth } });
     } catch (err) {
         res.status(500).json({ message: err.message });
     }
@@ -518,18 +540,26 @@ const reportRange = (q) => ({
 router.get("/report", reportOnly, async (req, res) => {
     try {
         const rows = await Entry.find({ ...reportScope(req), createdAt: reportRange(req.query) })
-            .select("telecallerId telecallerName status createdAt completedAt")
+            .select("telecallerId telecallerName status createdAt completedAt jobSheetId")
             .limit(20000).lean();
 
-        const map = new Map();
+        // Completed leads-la Delivered NR/NA aana job sheets
+const doneIds = rows.filter((e) => e.status === "completed" && e.jobSheetId).map((e) => e.jobSheetId);
+const retJobs = doneIds.length
+    ? await JobSheet.find({ _id: { $in: doneIds }, "device.mobileStatus": "Delivered NR/NA" }).select("_id").lean()
+    : [];
+const retSet = new Set(retJobs.map((j) => String(j._id)));
+
+const map = new Map();
         for (const e of rows) {
             const k = String(e.telecallerId);
-            const r = map.get(k) || { telecallerId: k, telecaller: e.telecallerName || "—", entries: 0, draft: 0, awaiting: 0, completed: 0, cancelled: 0, totalDays: 0 };
+            const r = map.get(k) || { telecallerId: k, telecaller: e.telecallerName || "—", entries: 0, draft: 0, awaiting: 0, completed: 0, returned: 0, cancelled: 0, totalDays: 0 };
             r.entries++;
             if (e.status === "draft") r.draft++;
             else if (e.status === "awaiting" || e.status === "taken") r.awaiting++;
             else if (e.status === "completed") {
                 r.completed++;
+                if (e.jobSheetId && retSet.has(String(e.jobSheetId))) r.returned++;
                 if (e.completedAt) r.totalDays += (new Date(e.completedAt) - new Date(e.createdAt)) / 86400000;
             } else r.cancelled++;                       // cancelled / expired
             map.set(k, r);
@@ -539,7 +569,7 @@ router.get("/report", reportOnly, async (req, res) => {
         const list = [...map.values()]
             .map((r) => ({
                 telecallerId: r.telecallerId, telecaller: r.telecaller, entries: r.entries, draft: r.draft,
-                awaiting: r.awaiting, completed: r.completed, cancelled: r.cancelled,
+                awaiting: r.awaiting, completed: r.completed, returned: r.returned, cancelled: r.cancelled,
                 conversion: pct(r.completed, r.entries),
                 avgDays: r.completed ? Math.round((r.totalDays / r.completed) * 10) / 10 : 0,
             }))
@@ -547,8 +577,8 @@ router.get("/report", reportOnly, async (req, res) => {
 
         const totals = list.reduce((t, r) => ({
             entries: t.entries + r.entries, draft: t.draft + r.draft, awaiting: t.awaiting + r.awaiting,
-            completed: t.completed + r.completed, cancelled: t.cancelled + r.cancelled,
-        }), { entries: 0, draft: 0, awaiting: 0, completed: 0, cancelled: 0 });
+            completed: t.completed + r.completed, returned: t.returned + r.returned, cancelled: t.cancelled + r.cancelled,
+        }), { entries: 0, draft: 0, awaiting: 0, completed: 0, returned: 0, cancelled: 0 });
         totals.conversion = pct(totals.completed, totals.entries);
 
         res.json({ rows: list, totals });
@@ -563,8 +593,67 @@ router.get("/report/entries", reportOnly, async (req, res) => {
         const items = await Entry.find({
             ...reportScope(req), telecallerId: req.query.telecallerId, createdAt: reportRange(req.query),
         })
-            .select("serialNo customer device deliveryMode status createdAt jobSheetNo")
+            .select("serialNo customer device deliveryMode status createdAt jobSheetNo jobSheetId")
             .sort({ createdAt: -1 }).limit(500).lean();
+        const ids = items.filter((x) => x.jobSheetId).map((x) => x.jobSheetId);
+        const jobs = ids.length
+            ? await JobSheet.find({ _id: { $in: ids } }).select("device.mobileStatus device.nrnaReason").lean()
+            : [];
+        const jm = new Map(jobs.map((j) => [String(j._id), j]));
+        for (const it of items) {
+            const j = it.jobSheetId ? jm.get(String(it.jobSheetId)) : null;
+            it.returned = !!j && j.device?.mobileStatus === "Delivered NR/NA";
+            it.returnReason = it.returned ? (j.device?.nrnaReason || "") : "";
+        }
+        res.json({ items });
+    } catch (err) {
+        res.status(500).json({ message: err.message });
+    }
+});
+
+/* ================= JOB SHEET -> which telecaller lead (read-only) ================= */
+router.get("/by-jobsheet/:jobSheetId", billingOnly, async (req, res) => {
+    try {
+        if (!mongoose.isValidObjectId(req.params.jobSheetId)) return res.status(400).json({ message: "Invalid id" });
+        const e = await Entry.findOne({ jobSheetId: req.params.jobSheetId, ...storeScope.cond(req) })
+            .select("serialNo telecallerName deliveryMode approxAmount courierName awb pod receivedByName createdAt")
+            .lean();
+        res.json(e || null);   // telecaller lead illaadha job sheet-ku null
+    } catch (err) {
+        res.status(500).json({ message: err.message });
+    }
+});
+
+/* ================= BILLING: PENDING LEAD MATCH (New Job Sheet suggestion) ================= */
+router.get("/match", billingOnly, async (req, res) => {
+    try {
+        const digits = String(req.query.contact || "").replace(/\D/g, "").slice(-10);
+        const name = String(req.query.name || "").trim();
+        const or = [];
+        if (digits.length === 10) or.push({ "customer.contact": { $regex: digits + "$" } });
+        if (name.length >= 3) {
+            const safe = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            or.push({ "customer.name": { $regex: "^" + safe + "$", $options: "i" } });
+        }
+        if (!or.length) return res.json({ items: [] });
+
+        const visible = {
+            $or: [
+                { status: "awaiting", takenBy: null },
+                { status: "taken", takenBy: req.user.userId },
+            ],
+        };
+        const rows = await Entry.find({ ...storeScope.cond(req), $and: [visible, { $or: or }] })
+            .select("serialNo customer device deliveryMode status receivedAt expectedDate approxAmount telecallerName")
+            .sort({ createdAt: -1 })
+            .limit(5)
+            .lean();
+
+        // courier: Received mark aana appuram dhaan take pannalaam
+        const items = rows.map((e) => ({
+            ...e,
+            canTake: e.status === "taken" || e.deliveryMode === "walkin" || !!e.receivedAt,
+        }));
         res.json({ items });
     } catch (err) {
         res.status(500).json({ message: err.message });
