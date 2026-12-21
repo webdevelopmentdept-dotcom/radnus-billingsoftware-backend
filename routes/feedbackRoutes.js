@@ -646,6 +646,65 @@ router.get("/summary", adminOnly, async (req, res) => {
   }
 });
 
+/* ============ SUMMARY → EXCEL (Feedback Report page, admin) ============ */
+router.post("/summary/export", adminOnly, async (req, res) => {
+  try {
+    const XLSX = require("xlsx");
+    const { from = "", to = "" } = req.body || {};
+    const team = Array.isArray(req.body?.team) ? req.body.team : [];
+
+    const SCEN = { delivered: "Delivered", delivered_nrna: "Delivered NR/NA", repaired: "Repaired", pending: "Pending", cancelled: "Cancelled" };
+    const fmt = (ms) => (ms ? new Date(ms).toLocaleString("en-GB", { timeZone: "Asia/Kolkata", hour12: true }) : "");
+
+    const teamRows = team.map((e, i) => ({
+      "S.No": i + 1,
+      "Employee": e.name || "",
+      "Calls": (e.collected || 0) + (e.attemptTotal || 0),
+      "Feedback": e.collected || 0,
+      "Not answered": e.attemptTotal || 0,
+      "Skipped": e.skipped || 0,
+      "Staff / Internal": e.internal || 0,
+      "Closed unreachable": e.closedUnreach || 0,
+      "Answered rate %": e.contactRate ?? "",
+      "Avg rating": e.avgRating ?? "",
+      "Flagged": e.flagged || 0,
+      "Active days": e.activeDays || 0,
+      "Calls / day": e.avgPerActiveDay ?? "",
+      "Last activity": fmt(e.lastActiveAt),
+      "Feedback by type": Object.entries(e.byScenario || {}).map(([k, v]) => `${SCEN[k] || k} ${v}`).join(" · "),
+    }));
+
+    const dayRows = [];
+    for (const e of team) {
+      const days = Object.entries(e.daily || {}).sort((a, b) => (a[0] < b[0] ? -1 : 1));
+      for (const [d, v] of days) {
+        dayRows.push({
+          "Employee": e.name || "",
+          "Date": String(d).split("-").reverse().join("/"),
+          "Feedback": v.c || 0,
+          "Not answered": v.a || 0,
+          "Total": (v.c || 0) + (v.a || 0),
+        });
+      }
+    }
+
+    const wb = XLSX.utils.book_new();
+    const ws1 = XLSX.utils.json_to_sheet(teamRows);
+    ws1["!cols"] = [6, 22, 8, 10, 13, 9, 15, 18, 15, 11, 9, 12, 11, 24, 40].map((w) => ({ wch: w }));
+    XLSX.utils.book_append_sheet(wb, ws1, "Calling team");
+    const ws2 = XLSX.utils.json_to_sheet(dayRows);
+    ws2["!cols"] = [22, 13, 10, 13, 8].map((w) => ({ wch: w }));
+    XLSX.utils.book_append_sheet(wb, ws2, "Day-wise activity");
+
+    const buf = XLSX.write(wb, { type: "buffer", bookType: "xlsx" });
+    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    res.setHeader("Content-Disposition", `attachment; filename="feedback-report_${from}_to_${to}.xlsx"`);
+    res.send(buf);
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
 
 /* ============ LOOKUP: job number search + "yen queue-la illa" reason ============ */
 router.get("/lookup", async (req, res) => {
@@ -705,20 +764,103 @@ router.get("/lookup", async (req, res) => {
   }
 });
 
+// Done tab: from/to = FEEDBACK date (table-la "Date" column = updatedAt). Date illaina null.
+const jobDateFilter = async (req) => {
+  const { from, to } = req.query;
+  if (!from && !to) return null;
+  const range = {};
+  if (from) { const f = new Date(from + "T00:00:00+05:30"); if (!isNaN(f)) range.$gte = f; }
+  if (to) { const t = new Date(to + "T23:59:59.999+05:30"); if (!isNaN(t)) range.$lte = t; }
+  if (!range.$gte && !range.$lte) return null;
+  return { updatedAt: range };
+};
+
 /* ============ DONE / INTERNAL / SKIPPED / UNREACHABLE ============ */
 router.get("/done", async (req, res) => {
   try {
-        let filter = doneFilter(req);
+    let filter = doneFilter(req);
     const sq = String(req.query.q || "").trim();
     if (sq) {
       const esc = sq.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       const rx = new RegExp(esc, "i");
       filter = { $and: [filter, { $or: [{ jobSheetNo: rx }, { customerName: rx }, { phone: rx }, { contact: rx }] }] };
     }
+    const jf = await jobDateFilter(req);
+    if (jf) filter = { $and: [filter, jf] };
     const list = await Feedback.find(filter)
-      .sort({ updatedAt: -1 }).limit(sq ? 500 : 150)
+      .sort({ updatedAt: -1 }).limit(5000)
       .select("jobSheetNo storeId customerName scenario rating flags state skipReason collectedBy updatedAt callAttempts")
     res.json(list);
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+/* ============ DONE → EXCEL EXPORT (date wise) ============ */
+router.get("/done/export", async (req, res) => {
+  try {
+    const XLSX = require("xlsx");
+    const sq = String(req.query.q || "").trim();
+
+    const and = [doneFilter(req)];
+    const jf = await jobDateFilter(req);
+    if (jf) and.push(jf);
+    if (sq) {
+      const esc = sq.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const rx = new RegExp(esc, "i");
+      and.push({ $or: [{ jobSheetNo: rx }, { customerName: rx }, { phone: rx }, { contact: rx }] });
+    }
+
+    const list = await Feedback.find({ $and: and }).sort({ updatedAt: -1 }).limit(10000).lean();
+
+    const stores = await Store.find().select("name isDefault").lean();
+    const storeName = (id) =>
+      (stores.find((s) => String(s._id) === String(id || "")) || stores.find((s) => s.isDefault))?.name || "";
+
+    const SCEN = { delivered: "Delivered", delivered_nrna: "Delivered NR/NA", repaired: "Repaired", pending: "Pending", cancelled: "Cancelled" };
+    const STATE = { done: "Done", internal: "Internal", skipped: "Skipped", unreachable: "Unreachable" };
+    const ATT = { not_answered: "Not Answered", busy: "Busy", switched_off: "Switched Off", callback: "Call Back Later", wrong_number: "Wrong Number" };
+    const fmt = (d) => (d ? new Date(d).toLocaleString("en-GB", { timeZone: "Asia/Kolkata", hour12: true }) : "");
+    const ansText = (a) => (Array.isArray(a) ? a.join(", ") : typeof a === "boolean" ? (a ? "Yes" : "No") : a == null ? "" : String(a));
+    const fixed = ["Job No", "Customer", "Contact", "Store", "Type", "Status", "Rating", "Flags", "Comments", "Follow-up", "Attempts", "Last Attempt", "Collected By", "Date"];
+    const qCols = [];
+    const rows = list.map((f, i) => {
+      const last = (f.callAttempts || []).slice(-1)[0];
+      const row = {
+        "S.No": i + 1,
+        "Job No": f.jobSheetNo || "",
+        "Customer": f.customerName || "",
+        "Contact": f.contact || f.phone || "",
+        "Store": storeName(f.storeId),
+        "Type": SCEN[f.scenario] || f.scenario || "",
+        "Status": STATE[f.state] || f.state || "",
+        "Rating": f.rating || "",
+        "Flags": (f.flags || []).join(", "),
+        "Comments": f.comments || f.skipReason || "",
+        "Follow-up": f.followUp?.required ? (f.followUp.note || "Yes") : "",
+        "Attempts": (f.callAttempts || []).length,
+        "Last Attempt": last ? (ATT[last.status] || last.status) : "",
+        "Collected By": f.collectedBy?.name || last?.by || "",
+        "Date": fmt(f.updatedAt),
+      };
+      for (const a of f.answers || []) {
+        const col = a.questionText || a.key;
+        if (!col) continue;
+        if (!fixed.includes(col) && !qCols.includes(col)) qCols.push(col);
+        row[col] = ansText(a.answer);
+      }
+      return row;
+    });
+
+    const headers = [...fixed, ...qCols];
+    const ws = XLSX.utils.json_to_sheet(rows, { header: headers });
+    ws["!cols"] = headers.map((h) => ({ wch: Math.min(Math.max(h.length + 2, 14), 40) }));
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, "Feedback Done");
+    const buf = XLSX.write(wb, { type: "buffer", bookType: "xlsx" });
+
+    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    res.setHeader("Content-Disposition", 'attachment; filename="feedback-done.xlsx"');
+    res.send(buf);
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -739,6 +881,7 @@ router.get("/attempts", async (req, res) => {
     const list = await Feedback.find(filter)
       .sort({ updatedAt: -1 }).limit(300)
       .select("jobSheet jobSheetNo storeId customerName contact phone isDealer scenario state callAttempts nextCallAt updatedAt")
+      .lean();
     // Call screen open panna job details venum
     const jobs = await JobSheet.find({ _id: { $in: list.map((f) => f.jobSheet) } })
       .select("jobSheetNo customer.name customer.contact device.make device.model device.mobileStatus service.engineer service.serviceRep service.deliveryDate isCancelled createdAt visualIssues")

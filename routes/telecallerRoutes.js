@@ -436,12 +436,26 @@ router.get("/queue", billingOnly, async (req, res) => {
         // storeManager / admin: yaar take pannirundhaalum paakkalaam (stuck lead release panna)
         if (req.user.role !== "user") visible.$or[1] = { status: "taken" };
 
+        // Search: name / contact / make / model / telecaller name
+        const q = String(req.query.q || "").trim();
+        let filt = { ...base, ...visible };
+        if (q) {
+            const rx = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+            filt = {
+                ...base,
+                $and: [
+                    visible,
+                    { $or: [{ "customer.name": rx }, { "customer.contact": rx }, { "device.make": rx }, { "device.model": rx }, { telecallerName: rx }] },
+                ],
+            };
+        }
+
         const [items, courier, walkin] = await Promise.all([
-            Entry.find({ ...base, ...visible, deliveryMode: mode }).populate("fromStoreId", "name").populate("fromStoreId", "name")
+            Entry.find({ ...filt, deliveryMode: mode }).populate("fromStoreId", "name").populate("fromStoreId", "name")
                 .sort(mode === "walkin" ? { expectedDate: 1, createdAt: 1 } : { receivedAt: -1, podAt: 1 })
                 .limit(300).lean(),
-            Entry.countDocuments({ ...base, ...visible, deliveryMode: "courier" }),
-            Entry.countDocuments({ ...base, ...visible, deliveryMode: "walkin" }),
+            Entry.countDocuments({ ...filt, deliveryMode: "courier" }),
+            Entry.countDocuments({ ...filt, deliveryMode: "walkin" }),
         ]);
         res.json({
             items: items.map((e) => ({ ...e, isMine: String(e.takenBy) === String(req.user.userId) })),
