@@ -708,7 +708,7 @@ router.get("/lookup", async (req, res) => {
 /* ============ DONE / INTERNAL / SKIPPED / UNREACHABLE ============ */
 router.get("/done", async (req, res) => {
   try {
-        let filter = doneFilter(req);
+    let filter = doneFilter(req);
     const sq = String(req.query.q || "").trim();
     if (sq) {
       const esc = sq.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -739,6 +739,7 @@ router.get("/attempts", async (req, res) => {
     const list = await Feedback.find(filter)
       .sort({ updatedAt: -1 }).limit(300)
       .select("jobSheet jobSheetNo storeId customerName contact phone isDealer scenario state callAttempts nextCallAt updatedAt")
+      .lean();
     // Call screen open panna job details venum
     const jobs = await JobSheet.find({ _id: { $in: list.map((f) => f.jobSheet) } })
       .select("jobSheetNo customer.name customer.contact device.make device.model device.mobileStatus service.engineer service.serviceRep service.deliveryDate isCancelled createdAt visualIssues")
