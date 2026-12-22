@@ -54,7 +54,7 @@ const istMonthStart = () => { const d = new Date(Date.now() + IST); d.setUTCDate
 // storeManager / admin mattum
 const reportOnly = (req, res, next) => {
     const r = req.user?.role;
-    if (r === "storeManager" || r === "admin") return next();
+    if (r === "storeManager" || r === "admin" || r === "user") return next();
     res.status(403).json({ message: "Report access only" });
 };
 
@@ -96,7 +96,7 @@ function parse(b) {
     if (amt > 1000000) return { error: "Approx amount looks too high" };
 
     const issues = Array.isArray(b.visualIssues) ? b.visualIssues.map(s).filter(Boolean) : [];
-        if (full && issues.length === 0) return { error: "Select at least one issue" };
+    if (full && issues.length === 0) return { error: "Select at least one issue" };
 
     return {
         data: {
@@ -254,28 +254,28 @@ router.get("/mine", teleOrAdmin, async (req, res) => {
         ]);
 
         // Job sheet-la "Delivered NR/NA" aana entries-ah returned nu mark pannu (compute-on-read, stale aagaadhu)
-const jsIds = items.filter((x) => x.jobSheetId).map((x) => x.jobSheetId);
-if (jsIds.length) {
-    const jobs = await JobSheet.find({ _id: { $in: jsIds } })
-        .select("device.mobileStatus device.nrnaReason device.nrnaNote").lean();
-    const jm = new Map(jobs.map((j) => [String(j._id), j]));
-    for (const it of items) {
-        const j = it.jobSheetId ? jm.get(String(it.jobSheetId)) : null;
-        it.jobStatus = j?.device?.mobileStatus || "";
-        it.returned = !!j && j.device?.mobileStatus === "Delivered NR/NA";
-        it.returnReason = it.returned ? (j.device?.nrnaReason || "") : "";
-        it.returnNote = it.returned ? (j.device?.nrnaNote || "") : "";
-    }
-}
+        const jsIds = items.filter((x) => x.jobSheetId).map((x) => x.jobSheetId);
+        if (jsIds.length) {
+            const jobs = await JobSheet.find({ _id: { $in: jsIds } })
+                .select("device.mobileStatus device.nrnaReason device.nrnaNote").lean();
+            const jm = new Map(jobs.map((j) => [String(j._id), j]));
+            for (const it of items) {
+                const j = it.jobSheetId ? jm.get(String(it.jobSheetId)) : null;
+                it.jobStatus = j?.device?.mobileStatus || "";
+                it.returned = !!j && j.device?.mobileStatus === "Delivered NR/NA";
+                it.returnReason = it.returned ? (j.device?.nrnaReason || "") : "";
+                it.returnNote = it.returned ? (j.device?.nrnaNote || "") : "";
+            }
+        }
 
-// Indha maasam completed aana leads-la evlo return aachu
-const monthIds = (await Entry.find({ ...base, status: "completed", completedAt: { $gte: istMonthStart() } })
-    .select("jobSheetId").lean()).map((x) => x.jobSheetId).filter(Boolean);
-const returnedMonth = monthIds.length
-    ? await JobSheet.countDocuments({ _id: { $in: monthIds }, "device.mobileStatus": "Delivered NR/NA" })
-    : 0;
+        // Indha maasam completed aana leads-la evlo return aachu
+        const monthIds = (await Entry.find({ ...base, status: "completed", completedAt: { $gte: istMonthStart() } })
+            .select("jobSheetId").lean()).map((x) => x.jobSheetId).filter(Boolean);
+        const returnedMonth = monthIds.length
+            ? await JobSheet.countDocuments({ _id: { $in: monthIds }, "device.mobileStatus": "Delivered NR/NA" })
+            : 0;
 
-res.json({ items, counts: { draft, awaiting, completed }, stats: { today, month, returnedMonth } });
+        res.json({ items, counts: { draft, awaiting, completed }, stats: { today, month, returnedMonth } });
     } catch (err) {
         res.status(500).json({ message: err.message });
     }
@@ -558,22 +558,42 @@ router.get("/report", reportOnly, async (req, res) => {
             .limit(20000).lean();
 
         // Completed leads-la Delivered NR/NA aana job sheets
-const doneIds = rows.filter((e) => e.status === "completed" && e.jobSheetId).map((e) => e.jobSheetId);
-const retJobs = doneIds.length
-    ? await JobSheet.find({ _id: { $in: doneIds }, "device.mobileStatus": "Delivered NR/NA" }).select("_id").lean()
-    : [];
-const retSet = new Set(retJobs.map((j) => String(j._id)));
+        const doneIds = rows.filter((e) => e.status === "completed" && e.jobSheetId).map((e) => e.jobSheetId);
+        const retJobs = doneIds.length
+            ? await JobSheet.find({ _id: { $in: doneIds }, "device.mobileStatus": "Delivered NR/NA" }).select("_id").lean()
+            : [];
+        const retSet = new Set(retJobs.map((j) => String(j._id)));
+        const moneyJobs = doneIds.length
+            ? await JobSheet.find({ _id: { $in: doneIds } })
+                .select("device.mobileStatus service.income service.serviceCharge service.spareCharge service.othersAmount service.balance rebillHistory.income rebillHistory.serviceCharge")
+                .lean()
+            : [];
+        const moneyMap = new Map(moneyJobs.map((j) => [String(j._id), j]));
 
-const map = new Map();
+        const map = new Map();
         for (const e of rows) {
             const k = String(e.telecallerId);
             const r = map.get(k) || { telecallerId: k, telecaller: e.telecallerName || "—", entries: 0, draft: 0, awaiting: 0, completed: 0, returned: 0, cancelled: 0, totalDays: 0 };
             r.entries++;
+            r.income ??= 0; r.service ??= 0; r.spare ??= 0; r.others ??= 0; r.balance ??= 0;
+            r.delivered ??= 0; r.notDelivered ??= 0;
             if (e.status === "draft") r.draft++;
             else if (e.status === "awaiting" || e.status === "taken") r.awaiting++;
             else if (e.status === "completed") {
                 r.completed++;
                 if (e.jobSheetId && retSet.has(String(e.jobSheetId))) r.returned++;
+                const mj = e.jobSheetId ? moneyMap.get(String(e.jobSheetId)) : null;
+                if (mj) {
+                    const rb = mj.rebillHistory || [];
+                    r.income += Number(mj.service?.income || 0) + rb.reduce((s, x) => s + Number(x.income || 0), 0);
+                    r.service += Number(mj.service?.serviceCharge || 0) + rb.reduce((s, x) => s + Number(x.serviceCharge || 0), 0);
+                    r.spare += Number(mj.service?.spareCharge || 0);
+                    r.others += Number(mj.service?.othersAmount || 0);
+                    r.balance += Number(mj.service?.balance || 0);
+                    const st = mj.device?.mobileStatus || "";
+                    if (st === "Delivered") r.delivered++;
+                    else if (st !== "Delivered NR/NA") r.notDelivered++;   // NR/NA already "Returned"
+                }
                 if (e.completedAt) r.totalDays += (new Date(e.completedAt) - new Date(e.createdAt)) / 86400000;
             } else r.cancelled++;                       // cancelled / expired
             map.set(k, r);
@@ -585,6 +605,8 @@ const map = new Map();
                 telecallerId: r.telecallerId, telecaller: r.telecaller, entries: r.entries, draft: r.draft,
                 awaiting: r.awaiting, completed: r.completed, returned: r.returned, cancelled: r.cancelled,
                 conversion: pct(r.completed, r.entries),
+                income: r.income, service: r.service, spare: r.spare, others: r.others, balance: r.balance,
+                delivered: r.delivered, notDelivered: r.notDelivered,
                 avgDays: r.completed ? Math.round((r.totalDays / r.completed) * 10) / 10 : 0,
             }))
             .sort((a, b) => b.completed - a.completed);
@@ -592,7 +614,13 @@ const map = new Map();
         const totals = list.reduce((t, r) => ({
             entries: t.entries + r.entries, draft: t.draft + r.draft, awaiting: t.awaiting + r.awaiting,
             completed: t.completed + r.completed, returned: t.returned + r.returned, cancelled: t.cancelled + r.cancelled,
-        }), { entries: 0, draft: 0, awaiting: 0, completed: 0, returned: 0, cancelled: 0 });
+            income: t.income + r.income, service: t.service + r.service, spare: t.spare + r.spare,
+            others: t.others + r.others, balance: t.balance + r.balance,
+            delivered: t.delivered + r.delivered, notDelivered: t.notDelivered + r.notDelivered,
+        }), {
+            entries: 0, draft: 0, awaiting: 0, completed: 0, returned: 0, cancelled: 0,
+            income: 0, service: 0, spare: 0, others: 0, balance: 0, delivered: 0, notDelivered: 0
+        });
         totals.conversion = pct(totals.completed, totals.entries);
 
         res.json({ rows: list, totals });
@@ -620,6 +648,133 @@ router.get("/report/entries", reportOnly, async (req, res) => {
             it.returnReason = it.returned ? (j.device?.nrnaReason || "") : "";
         }
         res.json({ items });
+    } catch (err) {
+        res.status(500).json({ message: err.message });
+    }
+});
+
+/* ================= DETAIL REPORT (telecaller-wise, job sheet rows) ================= */
+// GET /api/telecaller/report/detail?from=YYYY-MM-DD&to=YYYY-MM-DD&dateType=lead|job|delivery&telecallerId=&q=
+router.get("/report/detail", reportOnly, async (req, res) => {
+    try {
+        const { from, to, dateType = "lead", telecallerId } = req.query;
+        const sq = String(req.query.q || "").trim().toLowerCase();
+        const fromD = isYmd(from) ? istStart(from) : null;
+        const toD = isYmd(to) ? istEnd(to) : null;
+        const inRange = (d) => {
+            if (!d) return false;
+            const t = new Date(d).getTime();
+            if (fromD && t < fromD.getTime()) return false;
+            if (toD && t > toD.getTime()) return false;
+            return true;
+        };
+
+        // telecaller dropdown list (scope-kulla ellaa telecallers)
+        const scoped = await Entry.find(reportScope(req)).select("telecallerId telecallerName").limit(20000).lean();
+        const tcMap = new Map();
+        for (const e of scoped) {
+            const k = String(e.telecallerId);
+            if (!tcMap.has(k)) tcMap.set(k, { id: k, name: e.telecallerName || "—" });
+        }
+        const telecallers = [...tcMap.values()].sort((a, b) => a.name.localeCompare(b.name));
+
+        const and = [reportScope(req)];
+        if (mongoose.isValidObjectId(telecallerId)) and.push({ telecallerId });
+        if (dateType === "lead" && (fromD || toD)) {
+            const r = {};
+            if (fromD) r.$gte = fromD;
+            if (toD) r.$lte = toD;
+            and.push({ createdAt: r });
+        }
+        const entries = await Entry.find({ $and: and })
+            .select("serialNo telecallerId telecallerName status createdAt jobSheetId jobSheetNo customer device")
+            .sort({ createdAt: -1 }).limit(20000).lean();
+
+        const ids = entries.filter((e) => e.jobSheetId).map((e) => e.jobSheetId);
+        const jobs = ids.length
+            ? await JobSheet.find({ _id: { $in: ids } })
+                .select("jobSheetNo createdAt device.make device.model device.mobileStatus service rebillHistory spareItems rawSpareItems othersItems advanceItems")
+                .lean()
+            : [];
+        const jobMap = new Map(jobs.map((j) => [String(j._id), j]));
+
+        const num = (v) => Number(v || 0);
+        const sumBy = (arr, f) => (arr || []).reduce((s, x) => s + f(x), 0);
+        const moneyOf = (j) => {
+            const sv = j.service || {};
+            const rb = j.rebillHistory || [];
+            const others = j.othersItems || sv.othersItems || [];
+            const adv = j.advanceItems || sv.advanceItems || [];
+            return {
+                service: num(sv.serviceCharge) + sumBy(rb, (x) => num(x.serviceCharge)),
+                income: num(sv.income) + sumBy(rb, (x) => num(x.income)),
+                spare: num(sv.spareCharge),
+                rawSpare: sumBy(j.rawSpareItems || sv.rawSpareItems, (x) => (x.isReturned ? 0 : num(x.amount))),
+                balance: num(sv.balance),
+                others: others.length ? sumBy(others, (x) => num(x.amount)) : num(sv.othersAmount),
+                advance: adv.length ? sumBy(adv, (x) => num(x.amount)) : num(sv.advanceAmount),
+            };
+        };
+
+        const blank = () => ({
+            leads: 0, completed: 0, awaiting: 0, cancelled: 0, jobs: 0, delivered: 0, nrna: 0, notDelivered: 0,
+            service: 0, income: 0, spare: 0, rawSpare: 0, balance: 0, others: 0, advance: 0,
+        });
+        const groups = new Map();
+        const totals = blank();
+
+        for (const e of entries) {
+            const j = e.jobSheetId ? jobMap.get(String(e.jobSheetId)) : null;
+            const delivery = j?.service?.deliveryDate || null;
+
+            if ((fromD || toD) && dateType === "job" && !(j && inRange(j.createdAt))) continue;
+            if ((fromD || toD) && dateType === "delivery" && !(j && inRange(delivery))) continue;
+
+            if (sq) {
+                const hay = `${e.jobSheetNo || ""} ${e.customer?.name || ""} ${e.customer?.contact || ""} ${e.serialNo || ""}`.toLowerCase();
+                if (!hay.includes(sq)) continue;
+            }
+
+            const k = String(e.telecallerId);
+            const g = groups.get(k) || { telecallerId: k, telecaller: e.telecallerName || "—", rows: [], totals: blank() };
+            const m = j ? moneyOf(j) : null;
+            const status = j?.device?.mobileStatus || "";
+
+            const row = {
+                entryId: String(e._id),
+                serialNo: e.serialNo,
+                entryStatus: e.status,
+                jobId: j ? String(j._id) : "",
+                jobSheetNo: j?.jobSheetNo || e.jobSheetNo || "",
+                customer: e.customer?.name || "",
+                contact: e.customer?.contact || "",
+                device: [j?.device?.make || e.device?.make, j?.device?.model || e.device?.model].filter(Boolean).join(" "),
+                status,
+                leadCreatedAt: e.createdAt,
+                receivedAt: j?.createdAt || null,
+                deliveryDate: delivery,
+                ...(m || { service: 0, income: 0, spare: 0, rawSpare: 0, balance: 0, others: 0, advance: 0 }),
+            };
+            g.rows.push(row);
+
+            for (const t of [g.totals, totals]) {
+                t.leads++;
+                if (e.status === "completed") t.completed++;
+                else if (e.status === "awaiting" || e.status === "taken" || e.status === "draft") t.awaiting++;
+                else t.cancelled++;
+                if (j) {
+                    t.jobs++;
+                    if (status === "Delivered") t.delivered++;
+                    else if (status === "Delivered NR/NA") t.nrna++;
+                    else t.notDelivered++;
+                    for (const f of ["service", "income", "spare", "rawSpare", "balance", "others", "advance"]) t[f] += m[f];
+                }
+            }
+            groups.set(k, g);
+        }
+
+        const list = [...groups.values()].sort((a, b) => b.totals.income - a.totals.income);
+        res.json({ groups: list, totals, telecallers });
     } catch (err) {
         res.status(500).json({ message: err.message });
     }
