@@ -32,7 +32,7 @@ router.get("/relieved-reps", async (req, res) => {
 });
 
 const TAB_OF = {
-  delivered: "delivered", delivered_nrna: "delivered",
+  delivered: "delivered", delivered_nrna: "delivered_return",
   repaired: "repaired", pending: "pending", cancelled: "cancelled",
 };
 const ATTEMPT_STATUSES = ["not_answered", "busy", "switched_off", "wrong_number", "callback"];
@@ -95,7 +95,7 @@ router.get("/queue", async (req, res) => {
     }
 
     const jobs = await JobSheet.find(storeScope.and(req, { createdAt })).select("storeId")
-      .select("jobSheetNo customer.name customer.contact device.make device.model device.mobileStatus service.engineer service.serviceRep service.dealer service.deliveryDate isCancelled createdAt visualIssues rebillPending rebillHistory.rebilledAt rebillHistory.rebilledBy rebillHistory.status rebillHistory.income rebillHistory.deliveryDate rebillHistory.engineer rebillHistory.serviceRep")
+      .select("jobSheetNo customer.name customer.contact device.make device.model device.mobileStatus device.nrnaReason device.nrnaNote service.engineer service.serviceRep service.dealer service.deliveryDate isCancelled createdAt visualIssues rebillPending rebillHistory.rebilledAt rebillHistory.rebilledBy rebillHistory.status rebillHistory.income rebillHistory.deliveryDate rebillHistory.engineer rebillHistory.serviceRep")
       .lean();
 
     const ids = jobs.map((j) => j._id);
@@ -115,7 +115,7 @@ router.get("/queue", async (req, res) => {
     const dndSet = new Set(dnd);
     const exclSet = new Set(excl.map((x) => x.phone));
 
-    const counts = { delivered: 0, repaired: 0, pending: 0, cancelled: 0, callback: 0 };
+    const counts = { delivered: 0, delivered_return: 0, repaired: 0, pending: 0, cancelled: 0, callback: 0 };
     const groups = {};
 
     for (const j of jobs) {
@@ -156,12 +156,14 @@ router.get("/queue", async (req, res) => {
       }
       groups[key].jobs.push({
         _id: j._id, jobSheetNo: j.jobSheetNo, storeId: j.storeId || null, scenario,
-        status: j.device?.mobileStatus || "",
+       status: j.device?.mobileStatus || "",
+        nrnaReason: j.device?.nrnaReason || "", nrnaNote: j.device?.nrnaNote || "",
         make: j.device?.make || "", model: j.device?.model || "",
         daysOld,
         receivedAt: j.createdAt,
         issues: j.visualIssues || [],
         engineer: j.service?.engineer || "", serviceRep: j.service?.serviceRep || "",
+        district: j.customer?.district || "", taluk: j.customer?.taluk || "",
         deliveryDate: j.service?.deliveryDate || null,
         attempts: fb?.callAttempts?.length || 0,
         rebills: j.rebillHistory || [],
@@ -180,22 +182,6 @@ router.get("/queue", async (req, res) => {
     });
   } catch (err) {
     console.error("FEEDBACK QUEUE ERROR:", err);
-    res.status(500).json({ message: err.message });
-  }
-});
-
-
-/* ============ STORES (feedback card-la store badge-ku) ============ */
-// All-stores person / admin(All) -> ella store | matravanga -> avanga store mattum
-router.get("/stores", async (req, res) => {
-  try {
-    const sc = req.scope;
-    if (!sc || sc.legacy) return res.json([]);
-    const list = sc.all
-      ? await Store.find().select("name code city isDefault").lean()
-      : (sc.store ? [sc.store] : []);
-    res.json(list);
-  } catch (err) {
     res.status(500).json({ message: err.message });
   }
 });
@@ -235,7 +221,7 @@ router.get("/history", async (req, res) => {
     if (!rx) return res.json({ phone: digits, names: [], visitCount: 0, jobs: [], feedbacks: [] });
 
     const jobs = await JobSheet.find(storeScope.and(req, { $or: [{ "customer.contact": rx }, { "customer.altContact": rx }] })).select("storeId")
-      .select("jobSheetNo customer.name device.make device.model device.mobileStatus visualIssues service.engineer service.serviceRep service.deliveryDate isCancelled createdAt rebillPending rebillHistory.rebilledAt rebillHistory.rebilledBy rebillHistory.status rebillHistory.income rebillHistory.deliveryDate rebillHistory.engineer rebillHistory.serviceRep")
+      .select("jobSheetNo customer.name customer.district customer.taluk device.make device.model device.mobileStatus device.nrnaReason device.nrnaNote visualIssues service.engineer service.serviceRep service.deliveryDate isCancelled createdAt rebillPending rebillHistory.rebilledAt rebillHistory.rebilledBy rebillHistory.status rebillHistory.income rebillHistory.deliveryDate rebillHistory.engineer rebillHistory.serviceRep")
       .sort({ createdAt: -1 }).lean();
 
     // Repeat issue: same device + same issue, 90 naal kulla
@@ -752,6 +738,7 @@ router.get("/lookup", async (req, res) => {
         contact: j.customer?.contact || "",
         device: `${j.device?.make || ""} ${j.device?.model || ""}`.trim(),
         status: j.device?.mobileStatus || "",
+        nrnaReason: j.device?.nrnaReason || "", nrnaNote: j.device?.nrnaNote || "",
         scenario,
         tab: TAB_OF[scenario],
         inQueue: reasons.length === 0,
@@ -884,7 +871,7 @@ router.get("/attempts", async (req, res) => {
       .lean();
     // Call screen open panna job details venum
     const jobs = await JobSheet.find({ _id: { $in: list.map((f) => f.jobSheet) } })
-      .select("jobSheetNo customer.name customer.contact device.make device.model device.mobileStatus service.engineer service.serviceRep service.deliveryDate isCancelled createdAt visualIssues")
+      .select("jobSheetNo customer.name customer.contact customer.district customer.taluk device.make device.model device.mobileStatus device.nrnaReason device.nrnaNote service.engineer service.serviceRep service.deliveryDate isCancelled createdAt visualIssues")
       .lean();
     const jobMap = new Map(jobs.map((j) => [String(j._id), j]));
     const now = Date.now();
@@ -898,6 +885,7 @@ router.get("/attempts", async (req, res) => {
           jobSheetNo: j.jobSheetNo,
           scenario: getScenario(j),
           status: j.device?.mobileStatus || "",
+        nrnaReason: j.device?.nrnaReason || "", nrnaNote: j.device?.nrnaNote || "",
           make: j.device?.make || "",
           model: j.device?.model || "",
           daysOld: Math.floor((now - new Date(j.createdAt).getTime()) / DAY),
@@ -905,6 +893,8 @@ router.get("/attempts", async (req, res) => {
           issues: j.visualIssues || [],
           engineer: j.service?.engineer || "",
           serviceRep: j.service?.serviceRep || "",
+          district: j.customer?.district || "",
+          taluk: j.customer?.taluk || "",
           deliveryDate: j.service?.deliveryDate || null,
           attempts: f.callAttempts?.length || 0,
           nextCallAt: f.nextCallAt || null,

@@ -45,6 +45,7 @@ app.use(cors({
   credentials: true
 }));
 
+app.use(require("compression")());
 app.use(express.json());
 
 // ================= DB CONNECT =================

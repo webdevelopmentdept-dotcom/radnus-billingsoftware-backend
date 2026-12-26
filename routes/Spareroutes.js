@@ -1,7 +1,12 @@
 const express = require("express");
 const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const router = express.Router();
-const Spare = require("../models/Spare");
+
+// Spare name rename/delete: engineer-ku mattum block
+const notEngineer = (req, res, next) =>
+  req.user?.role === "engineer"
+    ? res.status(403).json({ message: "Not allowed for your role" })
+    : next();const Spare = require("../models/Spare");
 
 // GET — used to populate the searchable dropdown in SparePopup
 router.get("/", async (req, res) => {
@@ -32,14 +37,13 @@ router.post("/", async (req, res) => {
 });
 
 // UPDATE
-router.put("/:id", async (req, res) => {
+router.put("/:id", notEngineer, async (req, res) => {
   const updated = await Spare.findByIdAndUpdate(req.params.id, req.body, { new: true });
   res.json(updated);
 });
 
 // DELETE
-router.delete("/:id", async (req, res) => {
-  await Spare.findByIdAndDelete(req.params.id);
+router.delete("/:id", notEngineer, async (req, res) => {  await Spare.findByIdAndDelete(req.params.id);
   res.json({ message: "Deleted" });
 });
 

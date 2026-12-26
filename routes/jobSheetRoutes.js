@@ -38,6 +38,11 @@ router.use(storeScope);
 
 router.use(engineerLimits);
 
+// Name-a frontend kitta irundhu vaangaama, login token vechu DB-la irundhu edu
+const actorName = async (req) => {
+  const u = await require("../models/User").findById(req.user.userId).select("username name").lean();
+  return u?.username || u?.name || "admin";
+};
 router.param("id", async (req, res, next, id) => {
   try {
     if (!require("mongoose").isValidObjectId(id)) return next();   // handler-e error kudukkum
@@ -400,7 +405,7 @@ router.post("/:id/send-whatsapp", async (req, res) => {
 ===================================================== */
 router.put("/:id/rebill", async (req, res) => {
   try {
-    const { rebilledBy } = req.body;
+    const rebilledBy = await actorName(req);
     const job = await JobSheet.findById(req.params.id);
     if (!job) return res.status(404).json({ message: "Job not found" });
     if (!job.isInvoiced) return res.status(400).json({ message: "Job is not invoiced yet" });
@@ -553,7 +558,7 @@ router.post('/manual-insert', async (req, res) => {
 ===================================================== */
 router.patch("/:id/status", async (req, res) => {
   try {
-    const { status, updatedBy } = req.body;
+    const { status } = req.body; const updatedBy = await actorName(req);
     const job = await JobSheet.findByIdAndUpdate(
       req.params.id,
       { engineerStatus: status, $push: { statusLogs: { status, updatedBy, timestamp: new Date() } } },
@@ -804,7 +809,7 @@ router.get("/customers/search", async (req, res) => {
 ===================================================== */
 router.put("/:id/cancel", async (req, res) => {
   try {
-    const { cancelRemarks, cancelledBy } = req.body;
+    const { cancelRemarks } = req.body; const cancelledBy = await actorName(req);
 
     if (!cancelRemarks || !cancelRemarks.trim()) {
       return res.status(400).json({ message: "Cancel remarks is required" });
